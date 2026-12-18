@@ -7,3 +7,115 @@
 #   risk-infra-errors handler <controller class>             the error handler probe of a controller
 # A closed trigger leaves the list: the gates name the entries that are closed or gone, --baseline-prune drops them
 # and --baseline writes the list anew.
+risk-storage	src/main/java/com/example/billing/adapter/persistence/JdbcAccountRepository.java	JdbcRepositorySupport.execute(jdbc, "UPDATE accounts SET status = :status WHERE id = :id",
+risk-storage	src/main/java/com/example/billing/adapter/persistence/JdbcInvoiceRepository.java	JdbcRepositorySupport.execute(jdbc, "UPDATE invoices SET status = :status, paid_at = :paidAt WHERE id = :id",
+risk-storage	src/main/java/com/example/billing/adapter/persistence/JdbcSubscriptionRepository.java	String sql = "INSERT INTO subscriptions (id, account_id, plan_code, seats, status, period_start, period_end, created_at, version) "
+risk-storage	src/main/java/com/example/billing/adapter/persistence/JdbcSubscriptionRepository.java	String sql = "INSERT INTO subscriptions (id, account_id, plan_code, seats, status, period_start, period_end, created_at, version) "
+risk-storage	src/main/java/com/example/billing/adapter/persistence/JdbcSubscriptionRepository.java	String sql = "INSERT INTO subscriptions (id, account_id, plan_code, seats, status, period_start, period_end, created_at, version) "
+risk-storage	src/main/java/com/example/billing/adapter/persistence/JdbcSubscriptionRepository.java	String sql = "INSERT INTO subscriptions (id, account_id, plan_code, seats, status, period_start, period_end, created_at, version) "
+risk-storage	src/main/java/com/example/billing/adapter/persistence/JdbcSubscriptionRepository.java	String sql = "UPDATE subscriptions SET plan_code = :planCode, seats = :seats, status = :status, "
+risk-storage	src/main/java/com/example/billing/adapter/persistence/JdbcSubscriptionRepository.java	String sql = "UPDATE subscriptions SET plan_code = :planCode, seats = :seats, status = :status, "
+risk-storage	src/main/resources/schema.sql	account_id VARCHAR(64) NOT NULL REFERENCES accounts(id),
+risk-storage	src/main/resources/schema.sql	account_id VARCHAR(64) NOT NULL REFERENCES accounts(id),
+risk-storage	src/main/resources/schema.sql	amount NUMERIC(14, 2) NOT NULL
+risk-storage	src/main/resources/schema.sql	base_price NUMERIC(14, 2) NOT NULL,
+risk-storage	src/main/resources/schema.sql	billing_cycle VARCHAR(32) NOT NULL,
+risk-storage	src/main/resources/schema.sql	code VARCHAR(64) PRIMARY KEY,
+risk-storage	src/main/resources/schema.sql	description VARCHAR(255) NOT NULL,
+risk-storage	src/main/resources/schema.sql	entity_id VARCHAR(64) NOT NULL,
+risk-storage	src/main/resources/schema.sql	entity_type VARCHAR(64) NOT NULL,
+risk-storage	src/main/resources/schema.sql	event_type VARCHAR(64) NOT NULL,
+risk-storage	src/main/resources/schema.sql	external_ref VARCHAR(128) NOT NULL UNIQUE,
+risk-storage	src/main/resources/schema.sql	id VARCHAR(64) PRIMARY KEY,
+risk-storage	src/main/resources/schema.sql	id VARCHAR(64) PRIMARY KEY,
+risk-storage	src/main/resources/schema.sql	id VARCHAR(64) PRIMARY KEY,
+risk-storage	src/main/resources/schema.sql	id VARCHAR(64) PRIMARY KEY,
+risk-storage	src/main/resources/schema.sql	id VARCHAR(64) PRIMARY KEY,
+risk-storage	src/main/resources/schema.sql	idempotency_key VARCHAR(64) NOT NULL,
+risk-storage	src/main/resources/schema.sql	invoice_id VARCHAR(64) NOT NULL REFERENCES invoices(id) ON DELETE CASCADE,
+risk-storage	src/main/resources/schema.sql	kind VARCHAR(32) NOT NULL,
+risk-storage	src/main/resources/schema.sql	line_type VARCHAR(32) NOT NULL,
+risk-storage	src/main/resources/schema.sql	metric VARCHAR(64) NOT NULL,
+risk-storage	src/main/resources/schema.sql	name VARCHAR(200) NOT NULL,
+risk-storage	src/main/resources/schema.sql	name VARCHAR(200) NOT NULL,
+risk-storage	src/main/resources/schema.sql	overage_unit_price NUMERIC(14, 2) NOT NULL,
+risk-storage	src/main/resources/schema.sql	payload VARCHAR(1000) NOT NULL,
+risk-storage	src/main/resources/schema.sql	plan_code VARCHAR(64) NOT NULL REFERENCES plans(code),
+risk-storage	src/main/resources/schema.sql	status VARCHAR(32) NOT NULL,
+risk-storage	src/main/resources/schema.sql	status VARCHAR(32) NOT NULL,
+risk-storage	src/main/resources/schema.sql	status VARCHAR(32) NOT NULL,
+risk-storage	src/main/resources/schema.sql	subscription_id VARCHAR(64) NOT NULL REFERENCES subscriptions(id),
+risk-storage	src/main/resources/schema.sql	subscription_id VARCHAR(64) NOT NULL REFERENCES subscriptions(id),
+risk-storage	src/main/resources/schema.sql	subtotal NUMERIC(14, 2) NOT NULL,
+risk-storage	src/main/resources/schema.sql	tier VARCHAR(32) NOT NULL,
+risk-storage	src/main/resources/schema.sql	total NUMERIC(14, 2) NOT NULL,
+risk-storage	src/main/resources/schema.sql	unit_price NUMERIC(14, 2) NOT NULL,
+risk-input-cost	src/main/java/com/example/billing/application/InputValidator.java	private static final Pattern CODE_PATTERN = Pattern.compile("^[A-Z0-9][A-Z0-9_-]*$");
+risk-input-cost	src/main/java/com/example/billing/application/InputValidator.java	private static final Pattern KEY_PATTERN = Pattern.compile("^[A-Za-z0-9][A-Za-z0-9._:-]*$");
+risk-input-cost	src/main/java/com/example/billing/application/ScalarValidator.java	return Instant.parse(trimmed);
+risk-input-cost	src/main/java/com/example/billing/application/ScalarValidator.java	return LocalDate.parse(trimmed);
+risk-input-cost	src/main/java/com/example/billing/domain/Money.java	BigDecimal parsed = new BigDecimal(requireNonBlank(raw));
+risk-order	src/main/java/com/example/billing/adapter/persistence/JdbcAuditEventRepository.java	+ "WHERE entity_type = :entityType AND entity_id = :entityId ORDER BY seq ASC";
+risk-order	src/main/java/com/example/billing/adapter/persistence/JdbcInvoiceRepository.java	+ "FROM invoice_lines WHERE invoice_id = :invoiceId ORDER BY line_order ASC";
+risk-order	src/main/java/com/example/billing/adapter/persistence/JdbcInvoiceRepository.java	String sql = SELECT_COLS + " WHERE account_id = :accountId ORDER BY issued_at ASC, id ASC";
+risk-order	src/main/java/com/example/billing/adapter/persistence/JdbcInvoiceRepository.java	String sql = SELECT_COLS + " WHERE subscription_id = :subId ORDER BY issued_at ASC, id ASC";
+risk-order	src/main/java/com/example/billing/adapter/persistence/JdbcPlanRepository.java	String filter = activeOnly ? " WHERE active = TRUE ORDER BY code" : " ORDER BY code";
+risk-order	src/main/java/com/example/billing/adapter/persistence/JdbcUsageRepository.java	String sql = "SELECT " + COLUMNS + " FROM usage_records WHERE subscription_id = :subId ORDER BY recorded_at ASC, id ASC";
+risk-race	src/main/java/com/example/billing/adapter/persistence/JdbcSubscriptionRepository.java	+ "WHERE id = :id AND version = :expectedVersion";
+risk-race	src/main/java/com/example/billing/adapter/persistence/JdbcSubscriptionRepository.java	+ "period_start = :periodStart, period_end = :periodEnd, version = :version "
+risk-race	src/main/java/com/example/billing/application/UsageService.java	public UsageWriteResult record(RecordUsageCommand cmd) {
+risk-atomicity	src/main/java/com/example/billing/application/AccountService.java	@Transactional
+risk-atomicity	src/main/java/com/example/billing/application/InvoiceService.java	@Transactional
+risk-atomicity	src/main/java/com/example/billing/application/InvoiceService.java	@Transactional
+risk-atomicity	src/main/java/com/example/billing/application/InvoiceService.java	@Transactional
+risk-atomicity	src/main/java/com/example/billing/application/InvoiceService.java	public PeriodCloseResult closePeriod(String rawSubscriptionId) {
+risk-atomicity	src/main/java/com/example/billing/application/PlanService.java	@Transactional
+risk-atomicity	src/main/java/com/example/billing/application/PlanService.java	@Transactional
+risk-atomicity	src/main/java/com/example/billing/application/SubscriptionService.java	@Transactional
+risk-atomicity	src/main/java/com/example/billing/application/SubscriptionService.java	public SubscriptionCreationResult create(CreateSubscriptionCommand cmd) {
+risk-atomicity	src/main/java/com/example/billing/application/UsageService.java	@Transactional
+risk-replay	src/main/java/com/example/billing/adapter/persistence/JdbcUsageRepository.java	JdbcRepositorySupport.params("subId", subscriptionId, "key", idempotencyKey), JdbcUsageRepository::mapUsage);
+risk-replay	src/main/java/com/example/billing/adapter/persistence/JdbcUsageRepository.java	String sql = "SELECT " + COLUMNS + " FROM usage_records WHERE subscription_id = :subId AND idempotency_key = :key";
+risk-replay	src/main/java/com/example/billing/adapter/persistence/JdbcUsageRepository.java	public Optional<UsageRecord> findByIdempotencyKey(String subscriptionId, String idempotencyKey) {
+risk-replay	src/main/java/com/example/billing/adapter/persistence/JdbcUsageRepository.java	public Optional<UsageRecord> findByIdempotencyKey(String subscriptionId, String idempotencyKey) {
+risk-replay	src/main/java/com/example/billing/adapter/persistence/JdbcUsageRepository.java	record.idempotencyKey(),
+risk-replay	src/main/java/com/example/billing/adapter/web/ApiViews.java	String idempotencyKey,
+risk-replay	src/main/java/com/example/billing/adapter/web/ApiViews.java	String idempotencyKey,
+risk-replay	src/main/java/com/example/billing/adapter/web/UsageController.java	req.idempotencyKey(),
+risk-replay	src/main/java/com/example/billing/adapter/web/ViewMapper.java	record.idempotencyKey(),
+risk-replay	src/main/java/com/example/billing/application/RecordUsageCommand.java	String idempotencyKey,
+risk-replay	src/main/java/com/example/billing/application/UsageRepository.java	Optional<UsageRecord> findByIdempotencyKey(String subscriptionId, String idempotencyKey);
+risk-replay	src/main/java/com/example/billing/application/UsageRepository.java	Optional<UsageRecord> findByIdempotencyKey(String subscriptionId, String idempotencyKey);
+risk-replay	src/main/java/com/example/billing/application/UsageService.java	Optional<UsageRecord> existing = usage.findByIdempotencyKey(subscription.id(), key);
+risk-replay	src/main/java/com/example/billing/application/UsageService.java	String key = InputValidator.requireKey(cmd.idempotencyKey(), "idempotencyKey");
+risk-replay	src/main/java/com/example/billing/application/UsageService.java	UsageRecord raced = usage.findByIdempotencyKey(subscription.id(), key)
+risk-replay	src/main/java/com/example/billing/application/UsageService.java	throw BillingException.conflict("IDEMPOTENCY_CONFLICT", existing.idempotencyKey());
+risk-replay	src/main/java/com/example/billing/domain/UsageRecord.java	String idempotencyKey,
+risk-replay	src/main/resources/schema.sql	CONSTRAINT uk_usage_idempotency UNIQUE (subscription_id, idempotency_key)
+risk-replay	src/main/resources/schema.sql	CONSTRAINT uk_usage_idempotency UNIQUE (subscription_id, idempotency_key)
+risk-replay	src/main/resources/schema.sql	external_ref VARCHAR(128) NOT NULL UNIQUE,
+risk-replay	src/main/resources/schema.sql	idempotency_key VARCHAR(64) NOT NULL,
+risk-replay	src/main/resources/schema.sql	seq BIGINT GENERATED BY DEFAULT AS IDENTITY UNIQUE,
+risk-infra-errors	handler	com.example.billing.adapter.web.AccountController
+risk-infra-errors	handler	com.example.billing.adapter.web.AuditController
+risk-infra-errors	handler	com.example.billing.adapter.web.InvoiceController
+risk-infra-errors	handler	com.example.billing.adapter.web.PlanController
+risk-infra-errors	handler	com.example.billing.adapter.web.SubscriptionController
+risk-infra-errors	handler	com.example.billing.adapter.web.UsageController
+risk-infra-errors	src/main/java/com/example/billing/adapter/web/ApiExceptionHandler.java	@ExceptionHandler(BillingException.class)
+risk-infra-errors	src/main/java/com/example/billing/adapter/web/ApiExceptionHandler.java	@ExceptionHandler(HttpMessageNotReadableException.class)
+risk-infra-errors	src/main/java/com/example/billing/adapter/web/ApiExceptionHandler.java	@ExceptionHandler(MissingServletRequestParameterException.class)
+risk-infra-errors	src/main/java/com/example/billing/adapter/web/ApiExceptionHandler.java	@RestControllerAdvice
+risk-infra-errors	src/main/resources/application.properties	spring.datasource.driver-class-name=org.h2.Driver
+risk-infra-errors	src/main/resources/application.properties	spring.datasource.password=
+risk-infra-errors	src/main/resources/application.properties	spring.datasource.url=jdbc:h2:mem:billing;MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE;DEFAULT_NULL_ORDERING=HIGH;DB_CLOSE_DELAY=-1
+risk-infra-errors	src/main/resources/application.properties	spring.datasource.username=sa
+risk-infra-errors	src/main/resources/schema.sql	CONSTRAINT uk_usage_idempotency UNIQUE (subscription_id, idempotency_key)
+risk-infra-errors	src/main/resources/schema.sql	account_id VARCHAR(64) NOT NULL REFERENCES accounts(id),
+risk-infra-errors	src/main/resources/schema.sql	account_id VARCHAR(64) NOT NULL REFERENCES accounts(id),
+risk-infra-errors	src/main/resources/schema.sql	external_ref VARCHAR(128) NOT NULL UNIQUE,
+risk-infra-errors	src/main/resources/schema.sql	invoice_id VARCHAR(64) NOT NULL REFERENCES invoices(id) ON DELETE CASCADE,
+risk-infra-errors	src/main/resources/schema.sql	plan_code VARCHAR(64) NOT NULL REFERENCES plans(code),
+risk-infra-errors	src/main/resources/schema.sql	seq BIGINT GENERATED BY DEFAULT AS IDENTITY UNIQUE,
+risk-infra-errors	src/main/resources/schema.sql	subscription_id VARCHAR(64) NOT NULL REFERENCES subscriptions(id),
+risk-infra-errors	src/main/resources/schema.sql	subscription_id VARCHAR(64) NOT NULL REFERENCES subscriptions(id),
