@@ -271,13 +271,40 @@ def tools = gauntletFile('tools').absolutePath
 // The tools are compiled once per (gate javac + SHA-256 of tools/*.java) into a shared cache directory, falling back
 // to single-file source launch when javac is unavailable. UTF-8 is passed explicitly for Java 17 under POSIX locales.
 def sourceUtf8 = '-Dfile.encoding=UTF-8'
-// A gate the kit skips itself says why, in the build's output: the Stop hook and CI count a SKIPPED gate as run only
-// with this line. A project's enabled = false, or an onlyIf of its own, skips the task without one.
+// A gate the kit skips itself says why, in the build's output and in the journal of task outcomes: the Stop hook and CI
+// count a SKIPPED gate as run only with the kit's record. A project's enabled = false, or an onlyIf of its own, skips the
+// task without one.
 def skippedByTheKit = { Task task, String reason ->
-    task.logger.lifecycle("gauntlet: ${task.path} skipped by the kit - ${reason}")
+    // 5.2.2 (contract 15.4): the task's path in the tree of builds, as "> Task" prints it - :lib:riskProbes of
+    // includeBuild('lib'), where task.path is :riskProbes. Project.buildTreePath came with Gradle 8.3
+    def inTree = task.project.hasProperty('buildTreePath')
+    def project = inTree ? task.project.buildTreePath : task.project.path
+    def path = "${project == ':' ? '' : project}:${task.name}".toString()
+    task.logger.lifecycle("gauntlet: ${path} skipped by the kit - ${reason}")
+    // 5.3.1 (contract section 4): the record kitSkip goes to the service of the root build, looked up when the task runs
+    // (an included build is configured before the root: no service yet). Before Gradle 8.3 the path is the project's own
+    // (tree false): the Stop hook counts it for a task of the root build only
+    def top = task.project.gradle
+    while (top.parent != null) {
+        top = top.parent
+    }
+    top.sharedServices.registrations.findByName('GauntletTaskJournal')?.service?.get()
+            ?.kitSkip(path, inTree, task.project.gradle.parent == null, reason.toString())
     return false
 }
 def buildDirFile = { String path -> layout.buildDirectory.file(path).get().asFile }
+// 5.2.2 (contract 15.5, 16.5): Spring MVC is DispatcherServlet on the classpath - its class in a directory or an
+// archive, whatever the file is called (a jar without a version, a repackaged one); a look-alike name without it is
+// none. A loader of the files alone, without a parent, finds it as the JVM does: under META-INF/versions of a
+// multi-release jar, in a jar the Class-Path of a manifest names. Nothing is loaded.
+def hasDispatcherServlet = { Collection<File> classpath ->
+    def loader = new URLClassLoader(classpath.collect { it.toURI().toURL() } as URL[], (ClassLoader) null)
+    try {
+        return loader.getResource('org/springframework/web/servlet/DispatcherServlet.class') != null
+    } finally {
+        loader.close()
+    }
+}
 
 def compiledGauntletTools = { String javaExecPath ->
     def binDir = new File(javaExecPath).parentFile
@@ -404,12 +431,13 @@ def g = [
         tools                : tools,
         sourceUtf8           : sourceUtf8,
         skippedByTheKit      : skippedByTheKit,
+        hasDispatcherServlet : hasDispatcherServlet,
         buildDirFile         : buildDirFile,
         compiledGauntletTools: compiledGauntletTools,
 ]
 project.ext.__gauntlet = g
 
-['scope', 'jvm', 'checks', 'tests', 'metrics', 'risks', 'pit-impact', 'pit', 'gherkin-env', 'gherkin-tasks', 'lock'].each { String part ->
+['scope', 'jvm', 'checks', 'tests', 'metrics', 'risks', 'pit-impact', 'pit', 'gherkin-env', 'gherkin-tasks', 'journal', 'lock'].each { String part ->
     apply from: gauntletFile("gradle/${part}.gradle")
 }
 

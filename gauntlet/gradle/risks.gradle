@@ -10,6 +10,7 @@ def scope = g.scope
 def mergeBase = g.mergeBase
 def featuresDir = g.featuresDir
 def skippedByTheKit = g.skippedByTheKit
+def hasDispatcherServlet = g.hasDispatcherServlet
 def buildDirFile = g.buildDirFile
 def gateJavaBin = g.gateJavaBin
 def configureCucumber = g.configureCucumber
@@ -26,9 +27,11 @@ def declareEnvInputs = g.declareEnvInputs
 
 // A trigger of a risk class in the change is closed by a passing test with the class's tag that executes the trigger,
 // or by a waiver (risk-waivers.txt). riskTest and riskAcceptanceTest run only the tests tagged risk-*, with JaCoCo
-// and the kit's JUnit Platform listener, which records each test with its tags and outcome; riskCoverage turns their
-// execution data into XML; riskCensus (gauntlet/tools/risk_map.py --census) builds the risk map of the change and
-// judges it against both. The tags are the classes of gauntlet/risks.md - risk_map.py names the same twelve.
+// and the kit's JUnit Platform listener, which records each test with its tags and outcome and splits the execution
+// data by the risk classes of the passing tests that executed it; riskCoverage turns each class's data into an XML
+// report of its own; riskCensus (gauntlet/tools/risk_map.py --census) builds the risk map of the change and judges
+// each trigger against the records and the report of its class. The tags are the classes of gauntlet/risks.md -
+// risk_map.py names the same twelve.
 def riskTags = ['risk-storage', 'risk-input-cost', 'risk-order', 'risk-race', 'risk-atomicity', 'risk-replay',
                 'risk-infra-errors', 'risk-time', 'risk-money', 'risk-state', 'risk-volume', 'risk-contract']
 def riskMapScript = gauntletFile('tools/risk_map.py')
@@ -88,6 +91,9 @@ def riskMap = { ->
     return new JsonSlurper().parse(riskMapFile)
 }.memoize()
 def riskTriggers = { -> (riskMap().triggers as List).size() }
+// 5.2.2: the id of this Gradle run, in the debt of riskCensus and the report (or skip) of riskProbes over all the code:
+// risk_map.py --baseline takes the probe's part only from the same run - an earlier run's on disk is no evidence
+def riskBuildId = UUID.randomUUID().toString()
 // the tasks the kit skipped itself in this build: riskCensus accepts no other skip
 def kitSkipped = [] as Set
 def skipBecause = { Task task, String reason ->
@@ -154,7 +160,6 @@ def riskRun = { Test task ->
     def records = riskRecords(task.name)
     task.dependsOn 'gauntletScope', 'riskListener'
     task.classpath = task.classpath + files(listenerDir)
-    task.systemProperty 'gauntlet.risk.results', records.absolutePath
     task.outputs.dir(records).withPropertyName('riskRecords')
     task.testLogging { events 'failed'; exceptionFormat = 'full' }
     if (task.hasProperty('failOnNoDiscoveredTests')) {
@@ -163,9 +168,19 @@ def riskRun = { Test task ->
     task.doFirst {
         records.deleteDir()
         records.mkdirs()
+        // the listener dumps and resets the agent after each test: the coverage is in records/coverage/<class>/, and
+        // the task's own execution data file keeps only what ran after the last test - nothing reads it
         def jacoco = task.extensions.getByType(JacocoTaskExtension)
         jacoco.enabled = true
         jacoco.destinationFile?.delete()
+        // 5.2.2 (15.1, 16.1): one test at a time in one JVM - in parallel a shared container's work closed another
+        // test's line. These -D outrank the file and the project's properties; parallel put back (_JAVA_OPTIONS, a
+        // doFirst) the listener notes; riskCensus fails
+        task.maxParallelForks = 1
+        task.forkEvery = 0
+        task.jvmArgumentProviders.add({ ['-Djunit.jupiter.execution.parallel.enabled=false',
+                '-Dcucumber.execution.parallel.enabled=false',
+                "-Dgauntlet.risk.results=${records.absolutePath}" as String] } as CommandLineArgumentProvider)
     }
 }
 
@@ -179,6 +194,11 @@ tasks.register('riskTest', Test) {
     declareEnvInputs(it, testEnvKeys, 'testEnv')
     riskRun(it)
     onlyIf { task -> riskTriggers() > 0 || skipBecause(task, 'the risk map of the change is empty') }
+    // 5.2.2: a build without unit tests says so - a NO-SOURCE riskTest without the kit's line is no run (a filter
+    // leaves it NO-SOURCE too; gauntlet/hooks/stop_gate.py)
+    def testClasses = sourceSets.test.output.classesDirs
+    onlyIf { task -> !testClasses.asFileTree.matching { include '**/*.class' }.isEmpty() ||
+            skipBecause(task, 'no test class in src/test') }
     mustRunAfter 'test', 'archTest'
 }
 
@@ -195,33 +215,62 @@ tasks.register('riskAcceptanceTest', Test) {
     onlyIf { task -> riskTriggers() > 0 || skipBecause(task, 'the risk map of the change is empty') }
     mustRunAfter 'acceptanceTest', 'riskTest'
     doFirst { Test task ->
-        // as acceptanceTest: every fork runs every scenario, and the steps execute
-        task.maxParallelForks = 1
         task.jvmArgumentProviders.add({ cucumberRun.collect { key, value -> "-D${key}=${value}".toString() } }
                 as CommandLineArgumentProvider)
     }
 }
 
-// the execution data of the risk-* test tasks that ran in this build (ranInThisBuild), none of an earlier run's
-def riskExecutionData = { ->
-    riskTestTasks.collect { tasks.getByName(it) }.findAll { ranInThisBuild(it) }
-            .collect { it.extensions.getByType(JacocoTaskExtension).destinationFile }
-}
-tasks.register('riskCoverage', JacocoReport) {
-    group = 'gauntlet'
-    description = 'JaCoCo XML of the risk-* tests alone: the lines riskCensus finds executed.'
-    dependsOn riskTestTasks
-    executionData.setFrom(files({ riskExecutionData().findAll { it != null && it.isFile() } }))
-    classDirectories.setFrom(sourceSets.main.output.classesDirs)
-    sourceDirectories.setFrom(sourceSets.main.java.srcDirs)
-    reports {
-        xml.required = true
-        html.required = false
-        csv.required = false
-        xml.outputLocation = new File(riskDir, 'coverage.xml')
+// The execution data the listener left for each risk class (records/coverage/<class>/*.exec) by the risk-* test tasks
+// that ran in this build (ranInThisBuild), none of an earlier run's: {class: files}
+def riskCoverageDir = new File(riskDir, 'coverage')
+def riskClassData = { ->
+    def byClass = new TreeMap<String, List<File>>()
+    riskTestTasks.collect { tasks.getByName(it) }.findAll { ranInThisBuild(it) }.each { task ->
+        riskTags.each { String cls ->
+            def found = new File(new File(riskRecords(task.name), 'coverage'), cls).listFiles()
+                    ?.findAll { it.isFile() && it.name.endsWith('.exec') }?.sort()
+            if (found) {
+                byClass.computeIfAbsent(cls) { [] }.addAll(found)
+            }
+        }
     }
-    // replaces JacocoReport's own condition, which skips without the kit's reason
-    setOnlyIf { task -> !task.executionData.files.isEmpty() || skipBecause(task, 'no risk-* test ran') }
+    return byClass
+}
+tasks.register('riskCoverage') {
+    group = 'gauntlet'
+    description = 'JaCoCo XML per risk class: the lines the passing risk-* tests of that class executed (riskCensus).'
+    dependsOn riskTestTasks
+    def jacocoAnt = configurations.jacocoAnt
+    def mainClasses = sourceSets.main.output.classesDirs
+    inputs.files({ riskClassData().values().flatten() }).withPropertyName('executionData')
+            .withPathSensitivity(PathSensitivity.RELATIVE)
+    inputs.files(mainClasses).withPropertyName('classes').withNormalizer(ClasspathNormalizer)
+    outputs.dir(riskCoverageDir).withPropertyName('coverage')
+    onlyIf { task -> riskTestTasks.any { ranInThisBuild(tasks.getByName(it)) } || skipBecause(task, 'no risk-* test ran') }
+    doLast {
+        riskCoverageDir.deleteDir()
+        riskCoverageDir.mkdirs()
+        def byClass = riskClassData()
+        if (byClass.isEmpty()) {
+            return
+        }
+        ant.taskdef(name: 'gauntletRiskReport', classname: 'org.jacoco.ant.ReportTask', classpath: jacocoAnt.asPath)
+        byClass.each { String cls, List<File> found ->
+            ant.gauntletRiskReport {
+                executiondata {
+                    found.groupBy { it.parentFile }.each { File dir, List<File> inDir ->
+                        fileset(dir: dir, includes: inDir*.name.join(','))
+                    }
+                }
+                structure(name: cls) {
+                    classfiles {
+                        mainClasses.files.findAll { it.isDirectory() }.each { fileset(dir: it) }
+                    }
+                }
+                xml(destfile: new File(riskCoverageDir, "${cls}.xml"))
+            }
+        }
+    }
 }
 
 tasks.register('riskCensus', Exec) {
@@ -232,7 +281,7 @@ tasks.register('riskCensus', Exec) {
     workingDir projectDir
     doFirst {
         executable python()
-        args '-I', '-B', riskMapScript.absolutePath, '--census', *mapArgs(),
+        args '-I', '-B', riskMapScript.absolutePath, '--census', *mapArgs(), '--run', riskBuildId,
                 '--out', new File(riskDir, 'risk-map.json').absolutePath,
                 '--report', new File(riskDir, 'risk-census.md').absolutePath,
                 '--waivers', file(setting('risk.waivers', 'risk-waivers.txt')).absolutePath
@@ -254,7 +303,7 @@ tasks.register('riskCensus', Exec) {
             }
         }
         if (ranInThisBuild(tasks.getByName('riskCoverage'))) {
-            args '--coverage', new File(riskDir, 'coverage.xml').absolutePath
+            args '--coverage', riskCoverageDir.absolutePath
         }
     }
 }
@@ -282,11 +331,12 @@ def probeSkip = { ->
     if (!probe.application) {
         return 'no @SpringBootApplication class in src/main/java'
     }
+    // 5.2.2 (14.5): handlers come from dependencies too - none without DispatcherServlet
+    if (!hasDispatcherServlet(sourceSets.main.runtimeClasspath.files)) {
+        return 'no spring-webmvc on the runtime classpath'
+    }
     if (!(probe.scope as List)) {
         return 'the change touches no controller method and no request body type'
-    }
-    if (!configurations.testRuntimeClasspath.files.any { it.name.startsWith('spring-webmvc-') }) {
-        return 'no Spring MVC (spring-webmvc) on the test runtime classpath'
     }
     return null
 }.memoize()
@@ -298,7 +348,8 @@ def probeSkipped = { Task task, String reason ->
     def map = riskMap()
     if (map.scope == 'all') {
         probeReport.mkdirs()
-        new File(probeReport, 'risk-debt.txt').setText("# riskProbes scope=all head=${map.head} module=${map.module}\n" +
+        new File(probeReport, 'risk-debt.txt').setText("# riskProbes scope=all head=${map.head} run=${riskBuildId} " +
+                "module=${map.module}\n" +
                 "# riskProbes skipped - ${reason}\n", 'UTF-8')
     }
     return skipBecause(task, reason)
@@ -442,7 +493,8 @@ def probeTestSource = { String pkg, List declaration, String fixtures ->
 tasks.register('riskProbeClasses') {
     group = 'gauntlet'
     description = 'Generates the probe test of riskProbes and compiles it with the probe engine against the tests.'
-    dependsOn 'gauntletScope', 'testClasses'
+    // 5.2.2 (16.5): both classpaths are built before onlyIf reads them
+    dependsOn 'gauntletScope', 'testClasses', { [sourceSets.main.runtimeClasspath, sourceSets.test.runtimeClasspath] }
     onlyIf { probeSkip() == null }
     doLast {
         def probe = riskMap().probe
@@ -452,6 +504,10 @@ tasks.register('riskProbeClasses') {
             throw new GradleException("gauntlet: riskProbes runs a @SpringBootTest, which needs spring-test and " +
                     "spring-boot-test on the test runtime classpath: add testImplementation " +
                     "'org.springframework.boot:spring-boot-starter-test'.")
+        }
+        if (!hasDispatcherServlet(classpath)) {
+            throw new GradleException("gauntlet: riskProbes: main has DispatcherServlet, the tests do not - let " +
+                    "spring-webmvc reach them or, as the owner, risk.probes=off.")
         }
         def fixtures = sourceSets.test.output.classesDirs.files.findAll { it.isDirectory() }.collectMany { dir ->
             fileTree(dir).matching { include '**/RiskProbeFixtures.class' }.files.collect { found ->
@@ -483,6 +539,7 @@ tasks.register('riskProbes', Test) {
     useJUnitPlatform()
     systemProperty 'gauntlet.risk.map', riskMapFile.absolutePath
     systemProperty 'gauntlet.risk.probe.report', probeReport.absolutePath
+    systemProperty 'gauntlet.risk.run', riskBuildId
     testLogging { events 'failed'; exceptionFormat = 'full' }
     outputs.upToDateWhen { false }
     extensions.getByType(JacocoTaskExtension).enabled = false
@@ -498,7 +555,9 @@ tasks.register('riskProbes', Test) {
         if (lines.isFile()) {
             lines.eachLine('UTF-8') { logger.lifecycle(it) }
         } else {
-            logger.lifecycle('riskProbes: the probe test failed before the probe - see the failure above. Tests that ' +
+            // 5.2.2 (14.5): the map found no handler here
+            def none = riskMap().probe.handlers == false ? 'no Spring MVC handler in src/main/java of the build; ' : ''
+            logger.lifecycle("riskProbes: the probe test failed before the probe - ${none}see the failure above. Tests that " +
                     'start with a profile, a database or Testcontainers name their Spring Boot base test class or test ' +
                     'annotation in risk.probe.base of gauntlet/config/risks.properties (gauntlet/risks.md, "Пробы").')
         }

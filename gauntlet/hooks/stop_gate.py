@@ -9,8 +9,8 @@ An agent may not finish while the gauntlet is red.
                                                            # run Gradle into default or --log + content stamp
   stop_gate.py --verify-green gauntletFast [--log <log>] [--module <dir>]  # read-only check of green stamped log
   stop_gate.py --diff-digest <base> [--since <rev>] [--list]  # read-only M=<count> sha256=<16 hex> (+ delta/paths)
-  stop_gate.py --verify-ran gauntlet --log <gradle output>  # CI: did Gradle run every gate task?
-  stop_gate.py --classify-run gauntlet --exit-code <rc> --log <gradle output>  # CI parity: pass|fail|infra_error
+  stop_gate.py --verify-ran gauntlet --journal <journal>  # CI: did Gradle run every gate task?
+  stop_gate.py --classify-run gauntlet --exit-code <rc> --log <output> --journal <journal>  # CI: pass|fail|infra_error
 
 The gate runs only when the content of the working tree differs from what it was when the session
 started (the developer's pre-existing uncommitted work does not count, and committing it changes
@@ -65,8 +65,10 @@ BUILD_FILES = ["src", "gradle", "buildSrc", "build.gradle", "build.gradle.kts", 
 PROPERTIES = "gauntlet/config/gauntlet.properties"
 DEFAULT_FEATURES = "src/acceptanceTest/resources/features"
 # an uncommitted spec draft waits for the human: what runs the feature files waits with it (the risk census judges the
-# tagged scenarios too, so it waits as a whole)
-SPEC_DEPENDENT_TASKS = ["acceptanceTest", "acceptanceCheck", "riskAcceptanceTest", "riskCoverage", "riskCensus"]
+# tagged scenarios too, so it waits as a whole). 5.2.2: riskTest enters the graph of gauntletFast only through
+# riskCoverage and riskCensus - left out with them, Gradle drops it, and the hook must not ask for it
+SPEC_DEPENDENT_TASKS = ["acceptanceTest", "acceptanceCheck", "riskAcceptanceTest", "riskCoverage", "riskCensus",
+                        "riskTest"]
 # "module" in gauntlet.properties: the Gradle build directories inside a monorepo, comma-separated
 # ("" = one build at the repository root). Gradle runs in each changed module; every path below is
 # relative to the repository root.
@@ -89,11 +91,7 @@ NOISE = re.compile(r"^(Picked up (JAVA_TOOL_OPTIONS|_JAVA_OPTIONS|JDK_JAVA_OPTIO
                    r"> Task .*(UP-TO-DATE|NO-SOURCE|SKIPPED)$|\s*$)")
 CONTINUATION_MARGIN_S = 10 * 60   # added to the total run budget (modules * timeout): a slow Gradle run must not reset the counter
 # What a verdict of the gate rests on: the task the hook (or CI) runs and every gauntlet task under it, as
-# gauntlet/gauntlet.gradle wires them. Gradle prints "> Task <path>" (--console=plain, lifecycle log level) for each
-# task it ran, found up to date or skipped, and nothing for a task the build left out of its task graph - a build
-# script that adds it to gradle.startParameter.excludedTaskNames, a build that no longer applies the kit. The exit
-# code alone believed such a build: one line in build.gradle left out every gate and Gradle still printed BUILD
-# SUCCESSFUL.
+# gauntlet/gauntlet.gradle wires them; 5.3.1: by the journal of task outcomes (gradle/journal.gradle), not the console.
 GATE_TASKS = {
     "gauntletQuick": ["gauntletScope", "integrityCheck", "checkstyleGate", "pmdGate", "test", "archTest",
                       "testCensus", "jacocoTestReport", "crapGate", "cpdReport", "dryGate"],
@@ -104,10 +102,15 @@ GATE_TASKS = {
     "gherkinMutation": ["gauntletScope", "acceptanceTest", "gherkinMutants", "gherkinMutantsRun"],
     "gauntlet": ["gauntletFast", "mutationGate", "gherkinMutation"],
 }
-# "> Task :core:integrityCheck UP-TO-DATE": the name after the last ':' of the path, and the outcome if there is one
-TASK_LINE = re.compile(r"^> Task (?:\S*:)?([^\s:]+)(?:[ \t]+([A-Z][A-Z-]*))?[ \t]*\r?$", re.M)
-# A gate the kit skips itself (no feature file, nothing in scope) says so: gauntlet.gradle, skippedByTheKit
-KIT_SKIP_LINE = re.compile(r"^gauntlet: (?:\S*:)?([^\s:]+) skipped by the kit - ", re.M)
+# 5.3.1: the variable that names a run's journal; the outcomes of a task's record
+JOURNAL_VAR = "GAUNTLET_TASK_JOURNAL"
+OUTCOMES = {"EXECUTED", "UP-TO-DATE", "FROM-CACHE", "SKIPPED", "NO-SOURCE", "FAILED"}
+# 5.2.2 (contract 15.4): the tasks only the kit creates - a project that printed one of them is guarded. test,
+# archTest, acceptanceTest, pitest, jacocoTestReport and cpdReport are names a build has without the kit too
+KIT_TASKS = {"gauntletScope", "integrityCheck", "testCensus", "acceptanceCheck", "crapGate", "dryGate", "checkstyleGate",
+             "pmdGate", "censusListener", "riskListener", "riskTest", "riskAcceptanceTest", "riskCoverage", "riskCensus",
+             "riskProbeClasses", "riskProbes", "gherkinMutants", "gherkinMutantsRun", "gherkinMutation", "pitSummary",
+             "mutationGate", "gauntletPitImpact", "gauntletInfo", "gauntletQuick", "gauntletFast", "gauntlet"}
 # Gates with no onlyIf of the kit's own and no outputs: Gradle executes them on every run. SKIPPED, NO-SOURCE,
 # UP-TO-DATE or FROM-CACHE there means the build switched them off - tasks.named('integrityCheck') { enabled = false }
 # after apply, an onlyIf of its own, an empty input that skips, outputs that are up to date - and the skipped
@@ -117,6 +120,13 @@ MUST_EXECUTE = {"gauntletScope", "integrityCheck", "testCensus", "acceptanceChec
 # Gates the kit itself skips when there is nothing to judge: SKIPPED counts as run only with the kit's own line
 KIT_SKIPS = {"checkstyleGate", "pmdGate", "cpdReport", "acceptanceTest", "riskTest", "riskAcceptanceTest", "riskCoverage",
              "riskProbes", "pitest", "pitSummary", "gherkinMutantsRun"}
+# 5.2.2: riskProbes has no output a gate reads (outputs.upToDateWhen { false }): NO-SOURCE (a filter on the task),
+# UP-TO-DATE, FROM-CACHE and SKIPPED count as run only with the kit's own line
+KIT_RUNS_ONLY = {"riskProbes"}
+# 5.2.2: the risk-* tests and their coverage leave this build's data on disk when UP-TO-DATE or FROM-CACHE (ranInThisBuild
+# in gauntlet/gradle/risks.gradle) - a run; NO-SOURCE and SKIPPED count as run only with the kit's own line
+KIT_SKIPS_NO_SOURCE = {"riskTest", "riskAcceptanceTest", "riskCoverage"}
+NOT_A_RUN = {"NO-SOURCE", "UP-TO-DATE", "FROM-CACHE", "SKIPPED"}
 JUDGEMENT_GATES = {"integrityCheck", "checkstyleGate", "pmdGate", "test", "archTest", "testCensus",
                    "acceptanceTest", "acceptanceCheck", "crapGate", "dryGate", "riskTest", "riskAcceptanceTest",
                    "riskCensus", "riskProbes", "pitest", "pitSummary",
@@ -133,8 +143,6 @@ INFRA_ERROR_LINE = re.compile(
     r"gauntlet: gherkinMutantsRun shard \S+ failed with exit code)",
     re.M,
 )
-BUILD_SUCCESS_LINE = re.compile(r"^BUILD SUCCESSFUL\b", re.M)
-BUILD_FAILED_LINE = re.compile(r"^BUILD FAILED\b", re.M)
 # What reaches Gradle besides the tree and changes a build: the extra arguments of the hook, project properties and
 # system properties (ORG_GRADLE_*, GRADLE_OPTS, the JVM options), the JDK and the gate's JDK, the Gradle home with its
 # init scripts, the CI mode the scripts read, and the variables the project declares as test inputs (test.env,
@@ -185,6 +193,7 @@ def main():
     ap.add_argument("--verify-ran", metavar="TASK", help="judge the Gradle output in --log: did it run every gate task of TASK")
     ap.add_argument("--classify-run", metavar="TASK", help="classify the Gradle run in --log into pass, fail or infra_error")
     ap.add_argument("--exit-code", type=int, default=0, help="the exit code of Gradle for --classify-run")
+    ap.add_argument("--journal", help="the journal of the run --verify-ran / --classify-run judge")
     ap.add_argument("--log", action=GivenOnce,
                     help="the Gradle output that --run-logged / --verify-green / --verify-ran / --classify-run uses")
     opts = ap.parse_args()
@@ -196,10 +205,13 @@ def main():
         return 2
     if opts.diff_digest is not None:
         return diff_digest(opts.diff_digest, opts.list, opts.since)
+    if (opts.classify_run or opts.verify_ran) and not opts.journal:
+        sys.stderr.write("gauntlet: --verify-ran and --classify-run need --journal <file>\n")
+        return 2
     if opts.classify_run:
-        return classify_run(opts.classify_run, opts.exit_code, opts.log)
+        return classify_run(opts.classify_run, opts.exit_code, opts.log, opts.journal)
     if opts.verify_ran:
-        return verify_ran(opts.verify_ran, opts.log)
+        return verify_ran(opts.verify_ran, opts.journal)
     if opts.verify_green:
         return verify_green(opts.verify_green, opts.log, opts.module)
     if opts.run_logged:
@@ -213,8 +225,7 @@ def main():
     configure_module()
     state = state_dir()
     if state is None:
-        # The gate sees what changed through git and counts its attempts in .git/gauntlet-hook: without them it
-        # cannot run, and it must not hold the agent with a count it cannot keep. A silent 0 here read as green.
+        # no .git/gauntlet-hook: no attempts to count, no gate - said aloud (a silent 0 read as green)
         if not opts.record_start and os.environ.get("GAUNTLET_STOP_HOOK", "").lower() != "off":
             print(json.dumps({"systemMessage":
                               f"[gauntlet] {opts.task} did NOT run: {project} is not inside a git repository, or git "
@@ -751,9 +762,10 @@ def run_gradle(task, excluded, timeout, module=".", custom_log=None, write_stamp
     log_path = custom_log or log_file(module, shown_task)
     started = clock_ns()
     tree_before = module_tree_fingerprint(module) if (write_stamp and not excluded) else None
-    # Every failure below is a red run, never an exception: a hook that dies exits 1, and Claude Code lets the
-    # agent stop on that. A red run goes through the attempts counter, so the agent is never held for ever either.
+    # a failure is a red run, not an exception: a dead hook lets the agent stop
     env = gradle_env()
+    journal_name = os.path.basename(log_path) + (".quick" if report_task else "") + ".journal.jsonl"
+    env[JOURNAL_VAR] = os.path.join(os.path.dirname(os.path.abspath(log_path)), journal_name)
     shim_sock = os.environ.get("GAUNTLET_DOCKER_SHIM_SOCK", "/tmp/docker-pause-shim.sock")
     if not os.environ.get("DOCKER_HOST") and shim_sock:
         try:
@@ -762,37 +774,42 @@ def run_gradle(task, excluded, timeout, module=".", custom_log=None, write_stamp
         except OSError:
             pass
     try:
-        if log_dir_fd is None:
-            pre_fd = open_hook_log_dir_fd(module, custom_log)
-            try:
+        pre_fd = open_hook_log_dir_fd(module, custom_log) if log_dir_fd is None else log_dir_fd
+        try:
+            if log_dir_fd is None:
                 unlink_no_follow(pre_fd, os.path.basename(stamp_path_for(log_path)))
-            finally:
+            unlink_no_follow(pre_fd, journal_name)
+        finally:
+            if log_dir_fd is None:
                 os.close(pre_fd)
-        # bytes, decoded with replacement: one byte that is not UTF-8 must not kill the hook (text=True would)
+        # a byte not in UTF-8 must not kill the hook
         proc = subprocess.run(cmd, cwd=module, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout)
         code, output = proc.returncode, proc.stdout.decode("utf-8", "replace")
     except subprocess.TimeoutExpired as e:
         code = 124
-        # keep the partial output: the agent needs to see how far the run got before the timeout
         partial = e.stdout or b""
         output = partial.decode("utf-8", "replace") if isinstance(partial, bytes) else partial
         output += f"\nTIMEOUT: {' '.join(cmd)} did not finish within {timeout}s"
     except FileNotFoundError:
         code, output = 127, f"Cannot run {gradle}: not found"
     except OSError as e:
-        # gradlew is a directory or not executable, build/gauntlet is a file, the module path is a file
+        # gradlew, build/gauntlet or the module unusable
         code, output = 126, f"gauntlet: cannot run {gradle} {shown_task} in {module}: {e}"
-    missing = not_run(task, output, excluded) if code == 0 else []
-    if missing:
-        shown_missing = ([shown_task.rsplit(":", 1)[-1], *missing[1:]]
-                         if report_task and len(missing) > 1 and missing[0] == "gauntletQuick" else missing)
-        code, output = 1, output + "\n" + not_run_message(shown_task, shown_missing)
     own_dfd = None
     dfd = log_dir_fd
+    journal, why, raw = None, "", b""
     try:
         if dfd is None:
             own_dfd = open_hook_log_dir_fd(module, custom_log)
             dfd = own_dfd
+        journal, why, raw = journal_of(env[JOURNAL_VAR], code, module, dfd)
+        missing = not_run(task, journal, excluded) if code == 0 and journal else []
+        if why:
+            code, output = code or 1, output + "\n" + cannot_judge(shown_task, why)
+        elif missing:
+            shown_missing = ([shown_task.rsplit(":", 1)[-1], *missing[1:]]
+                             if report_task and len(missing) > 1 and missing[0] == "gauntletQuick" else missing)
+            code, output = 1, output + "\n" + not_run_message(shown_task, shown_missing, journal)
         write_regular_no_follow(dfd, os.path.basename(log_path), output.encode("utf-8"))
     except OSError as e:
         if logged_run:
@@ -812,7 +829,7 @@ def run_gradle(task, excluded, timeout, module=".", custom_log=None, write_stamp
                 try:
                     record_gate_stamp(abs_log, task, repo_common, module, code, output, tree_before, tree_after,
                                       inside and touched_since(module, started) is None,
-                                      log_dir_fd=dfd, raise_on_error=True)
+                                      log_dir_fd=dfd, raise_on_error=True, journal=(env[JOURNAL_VAR], raw, journal))
                 except OSError as e:
                     output += f"\ngauntlet: cannot write the hook stamp {stamp_path_for(log_path)}: {e}. The run does not count"
                     code = 1
@@ -955,7 +972,8 @@ def logged_green(state, task, modules):
         for covering in covering_tasks(task):
             stamp = read_logged_green_stamp(state, covering, module)
             if not stamp or stamp.get("exit_code") != 0 or stamp.get("task") != covering \
-                    or stamp.get("module") != module or stamp.get("repo_common") != repo_common:
+                    or stamp.get("module") != module or stamp.get("repo_common") != repo_common \
+                    or not stamp.get("journal_sha256"):
                 continue
             tree = module_tree_fingerprint(module) if tree is None else tree
             environment = gradle_environment(module) if environment is None else environment
@@ -986,63 +1004,122 @@ def gate_tasks(task):
     return names
 
 
-def not_run(task, output, excluded=()):
-    """The gate tasks of `task` that Gradle did not run, except those the hook left out itself: no "> Task" line, or one
-    whose outcome says the build switched the gate off (MUST_EXECUTE, KIT_SKIPS)."""
-    kit_skipped = set(KIT_SKIP_LINE.findall(output))
-    ran = set()
-    for name, outcome in TASK_LINE.findall(output):
-        if name in MUST_EXECUTE and outcome:
-            continue
-        if name in KIT_SKIPS and outcome == "SKIPPED" and name not in kit_skipped:
-            continue
-        ran.add(name)
-    return [n for n in gate_tasks(task) if n not in ran and n not in excluded]
-
-
-def not_run_message(task, missing):
-    them = "it" if len(missing) == 1 else "them"
-    return (f"gauntlet: Gradle finished {task} without running {', '.join(missing)} - no \"> Task\" line shows "
-            f"{them} executed. The build left {them} out (gradle.startParameter.excludedTaskNames in a build script, -x), "
-            f"skipped {them} (enabled = false, an onlyIf of its own: SKIPPED without the kit's own reason, NO-SOURCE, "
-            f"UP-TO-DATE of a gate that always executes) or no longer applies gauntlet/gauntlet.gradle; or the log "
-            f"level hides task lines (org.gradle.logging.level in gradle.properties, -q). The gate is red until Gradle "
-            f"runs every one of them.")
-
-
-def verify_ran(task, log):
-    """CI: the same judgement of a finished, green Gradle run as the Stop hook's. 0 = every gate task ran."""
+def read_journal(raw, code, root):
+    """The records of one run of Gradle in `root` (gradle/journal.gradle), or None and why they are no verdict."""
     try:
-        with open(log, "rb") as f:
-            output = f.read().decode("utf-8", "replace")
+        records = [dict(json.loads(line)) for line in raw.decode("utf-8").splitlines()]
+    except (ValueError, TypeError) as e:
+        return None, f"a line is no record ({e})"
+    if not records:
+        return None, ("Gradle stopped before its first task" if code else "the kit could not write it (no directory, a "
+                      "path the JVM cannot encode), Gradle ran no task (all left out: gradle.startParameter."
+                      "excludedTaskNames, -x; --dry-run) or the root build has no kit")
+    if [r.get("journal") for r in records] != [1] + [None] * (len(records) - 1):
+        return None, "it is no journal of one run, format 1 (two runs wrote it: a child Gradle, gauntletInfo)"
+    if {r.get("run") for r in records} != {records[0].get("run")}:
+        return None, "another run's records are in it"
+    if [r.get("end") for r in records] != [None] * (len(records) - 1) + [True]:
+        return None, "the run did not end (a timeout, a dead daemon, a file the kit could not write)"
+    top = os.path.realpath(str(records[0].get("root")))
+    if os.path.commonpath([top, os.path.realpath(root)]) != top:
+        return None, f"it is the journal of {records[0].get('root')}, not of {root}"
+    bad = [r for r in records if "task" in r and r.get("outcome") not in OUTCOMES]
+    return (None, f"unknown outcome of {bad[0]['task']}") if bad else (records, None)
+
+
+def journal_of(path, code, root, dir_fd=None):
+    """(records, why, bytes) of a journal file (no link followed in dir_fd); no file is an empty journal."""
+    try:
+        if dir_fd is None:
+            with open(path, "rb") as f:
+                raw = f.read()
+        else:
+            raw = read_regular_no_follow(dir_fd, os.path.basename(path))
+    except FileNotFoundError:
+        raw = b""
     except (OSError, TypeError) as e:
-        print(f"gauntlet: cannot read the Gradle output {log}: {e}")
-        return 2
-    missing = not_run(task, output)
+        return None, f"cannot read the journal {path}: {e}", b""
+    return (*read_journal(raw, code, root), raw)
+
+
+def not_run(task, journal, excluded=()):
+    """The gate tasks of `task` the journal does not show run, but those the hook left out: no record, or an outcome
+    that says the build switched the gate off (MUST_EXECUTE, KIT_SKIPS). 5.2.2 (14.4, 16.4): by the full path; a project
+    that ran a task only the kit creates (KIT_TASKS) runs every gate task; one gives the names, several the paths. 5.3.1:
+    so does the project of a task path (No 25); a skip of the kit without the path in the tree (Gradle < 8.3, No 28)
+    counts for the root build only."""
+    names = gate_tasks(task)
+    kit_skipped = {r["kitSkip"] for r in journal if "kitSkip" in r and (r.get("tree") or r.get("rootBuild"))}
+    own = ":" + task[:len(task) - len(names[0])].lstrip(":") if ":" in task else ""
+    ran, guarded = ({own: set()}, {own}) if own else ({}, set())
+    for r in (r for r in journal if "task" in r):
+        path, outcome = r["task"], r["outcome"]
+        name = path.rsplit(":", 1)[-1]
+        project = path[:len(path) - len(name)] or ":"
+        if name in KIT_TASKS:
+            guarded.add(project)
+            ran.setdefault(project, set())
+        done = ran.setdefault(project, set()) if name in names else set()
+        if (name in MUST_EXECUTE and outcome != "EXECUTED") or r.get("skip", outcome) != outcome:
+            continue
+        if path not in kit_skipped and (
+            (name in KIT_RUNS_ONLY and outcome in NOT_A_RUN)
+            or (name in KIT_SKIPS_NO_SOURCE and outcome in ("NO-SOURCE", "SKIPPED"))
+            or (name in KIT_SKIPS and outcome == "SKIPPED")
+        ):
+            continue
+        done.add(name)
+    if len(guarded) <= 1:
+        done = ran[min(guarded)] if guarded else set().union(*ran.values())
+        return [n for n in names if n not in done and n not in excluded]
+    return [f"{project}{n}" for project in sorted(guarded) for n in names if n not in ran[project] and n not in excluded]
+
+
+def not_run_message(task, missing, journal=()):
+    them = "it" if len(missing) == 1 else "them"
+    old = sorted(r["kitSkip"] for r in journal if "kitSkip" in r and not r.get("tree") and not r.get("rootBuild"))
+    return (f"gauntlet: Gradle finished {task} without running {', '.join(missing)} - the journal of task outcomes "
+            f"shows {them} not executed: left out (gradle.startParameter.excludedTaskNames, -x), skipped by the build "
+            f"(enabled = false, an onlyIf of its own, NO-SOURCE of a filter, UP-TO-DATE of a gate that always "
+            f"executes) or no kit applied. Red until Gradle runs {them}."
+            + (f" Gradle before 8.3 does not name the task of an included build the kit skipped ({', '.join(old)}): "
+               f"run the gate on 8.3+ or in that build." if old else ""))
+
+
+def cannot_judge(task, why):
+    return f"gauntlet: cannot judge {task}: {why}. The journal of task outcomes is no verdict: red."
+
+
+def verify_ran(task, journal_path):
+    """CI: the hook's judgement of a green run by its journal (the build in the current directory). 0 = all ran."""
+    journal, why, _ = journal_of(journal_path, 0, os.getcwd())
+    missing = why or not_run(task, journal)
     if missing:
-        print(not_run_message(task, missing))
+        print(cannot_judge(task, why) if why else not_run_message(task, missing, journal))
         return 1
     return 0
 
 
-def classify_run(task, exit_code, log):
-    """CI parity: distinguish 'pass', 'fail' (negative verdict of an executed gate), and 'infra_error'."""
+def classify_run(task, exit_code, log, journal_path):
+    """CI: 'pass', 'fail' (an executed gate said no) or 'infra_error'."""
     try:
         with open(log, "rb") as f:
             output = f.read().decode("utf-8", "replace")
     except (OSError, TypeError):
+        output = None
+    journal = journal_of(journal_path, exit_code, os.getcwd())[0]
+    if output is None or journal is None:
         print("infra_error")
         return 0
     if exit_code == 0:
-        print("pass" if not not_run(task, output) else "infra_error")
+        print("pass" if not not_run(task, journal) else "infra_error")
         return 0
     if INFRA_ERROR_LINE.search(output):
         print("infra_error")
         return 0
-    tasks = TASK_LINE.findall(output)
-    scope_ran = any(name == "gauntletScope" and not outcome for name, outcome in tasks)
+    tasks = [(r["task"].rsplit(":", 1)[-1], r["outcome"]) for r in journal if "task" in r]
     failed_names = [name for name, outcome in tasks if outcome == "FAILED"]
-    if scope_ran and failed_names and all(name in JUDGEMENT_GATES for name in failed_names):
+    if ("gauntletScope", "EXECUTED") in tasks and failed_names and all(n in JUDGEMENT_GATES for n in failed_names):
         print("fail")
     else:
         print("infra_error")
@@ -1053,12 +1130,11 @@ def stamp_path_for(log_path):
     return log_path + ".stamp.json"
 
 
-def is_green_gate_output(task, exit_code, output):
-    if exit_code != 0 or not_run(task, output) or INFRA_ERROR_LINE.search(output):
+def is_green_gate_output(task, exit_code, output, journal):
+    """5.3.1: no BUILD SUCCESSFUL in it - the quiet log level hides that line too."""
+    if exit_code != 0 or not journal or not_run(task, journal) or INFRA_ERROR_LINE.search(output):
         return False
-    if BUILD_FAILED_LINE.search(output) or not BUILD_SUCCESS_LINE.search(output):
-        return False
-    return not any(outcome == "FAILED" for _, outcome in TASK_LINE.findall(output))
+    return not any(r.get("outcome") == "FAILED" for r in journal)
 
 
 def real_git_common_dir():
@@ -1287,11 +1363,10 @@ def unlink_no_follow(dir_fd, name):
 
 
 def record_gate_stamp(log_path, task, repo_common, module, code, output, tree_before, tree_after, stampable=True,
-                      *, log_dir_fd=None, raise_on_error=False):
+                      *, log_dir_fd=None, raise_on_error=False, journal=(None, b"", None)):
     sp = stamp_path_for(log_path)
     log_name, stamp_name = os.path.basename(log_path), os.path.basename(sp)
-    clean_task = task.rsplit(":", 1)[-1]
-    green = tree_before and tree_before == tree_after and is_green_gate_output(clean_task, code, output)
+    green = tree_before and tree_before == tree_after and is_green_gate_output(task, code, output, journal[2])
     own_fd = log_dir_fd is None
     dfd = log_dir_fd
     try:
@@ -1312,6 +1387,8 @@ def record_gate_stamp(log_path, task, repo_common, module, code, output, tree_be
                 "exit_code": 0,
                 "tree": tree_after,
                 "log_sha256": hashlib.sha256(raw_written).hexdigest(),
+                "journal": journal[0],
+                "journal_sha256": hashlib.sha256(journal[1]).hexdigest(),
             }
             write_regular_no_follow(dfd, stamp_name, json.dumps(payload).encode("utf-8"))
             return payload
@@ -1466,11 +1543,11 @@ def open_default_log_dir_fd(base_dir, uid, mod_hash):
 def logged_summary_lines(output, ret):
     picked, seen, build_line = [], set(), None
     for line in output.splitlines():
-        if line.startswith("gauntlet scope: ") or KIT_SKIP_LINE.match(line) or line.startswith("GHERKIN LOOKUP "):
+        if line.startswith(("gauntlet scope: ", "GHERKIN LOOKUP ")) or " skipped by the kit - " in line:
             if line not in seen:
                 seen.add(line)
                 picked.append(line)
-        elif BUILD_SUCCESS_LINE.match(line) or BUILD_FAILED_LINE.match(line) or line.startswith("TIMEOUT: "):
+        elif line.startswith(("BUILD SUCCESSFUL", "BUILD FAILED", "TIMEOUT: ")):
             build_line = line
     if build_line:
         picked.append(build_line)
@@ -1546,9 +1623,12 @@ def run_logged(task, log_arg, module_arg=None, timeout=1700):
                     return 2
                 tree_after, still_inside = module_tree_state(module)
                 stampable = linked_inside and still_inside and touched_since(module, started) is None
+                jpath = log_abs + ".journal.jsonl"
+                journal, _, raw = journal_of(jpath, code, module, log_dir_fd)
                 try:
                     payload = record_gate_stamp(log_abs, task, repo_common, module, code, output, tree_before, tree_after,
-                                                stampable, log_dir_fd=log_dir_fd, raise_on_error=True)
+                                                stampable, log_dir_fd=log_dir_fd, raise_on_error=True,
+                                                journal=(jpath, raw, journal))
                 except OSError as e:
                     sys.stderr.write(f"gauntlet: cannot write the stamp {sp_abs}: {e}. The run does not count\n")
                     sys.stdout.write("\n".join(logged_summary_lines(output, 2)) + "\n")
@@ -1724,7 +1804,7 @@ def protected_repo_roots():
 
 
 def unusable_log(log_abs):
-    """Why --run-logged must not write its log (and the stamp next to it) there, or None. The log goes to a place of
+    """Why --run-logged must not write its log (and the files next to it) there, or None. The log goes to a place of
     its own: not into a work tree of the repository or its git directory - the hook's state (<session>.start,
     last-red-*, the stamps), a kit file, the code a role must not write -, not into the user's configuration of the
     agent tools that the guard protects outside the repository (USER_CONFIG: the Gradle output over
@@ -1734,7 +1814,8 @@ def unusable_log(log_abs):
     for root in protected_repo_roots():
         if real == root or real.startswith(root.rstrip(os.sep) + os.sep):
             return f"it is inside {root} (the repository or its git directory)"
-    for path in (log_abs, stamp_path_for(log_abs)):
+    paths = (log_abs, stamp_path_for(log_abs), log_abs + ".journal.jsonl", log_abs + ".quick.journal.jsonl")
+    for path in paths:
         place = user_config_holding(os.path.realpath(path))
         if place:
             return (f"{path} lies in {place}, the user's configuration outside the repository that the guard "
@@ -1742,7 +1823,7 @@ def unusable_log(log_abs):
                     f"the hooks off)")
     if not os.path.isdir(os.path.dirname(real)):
         return "its directory does not exist"
-    for path in (log_abs, stamp_path_for(log_abs)):
+    for path in paths:
         if os.path.lexists(path) and (os.path.islink(path) or not os.path.isfile(path)):
             return f"{path} exists and is no regular file"
         if os.path.lexists(path) and os.lstat(path).st_nlink > 1:
@@ -1859,7 +1940,7 @@ def verify_green(task, log_arg=None, module_arg=None):
         log_sha = stamp.get("log_sha256") if stamp else None
         if (not stamp or stamp.get("exit_code") != 0 or stamp.get("task") != covering
                 or stamp.get("module") != module or stamp.get("repo_common") != repo_common
-                or not isinstance(log_sha, str) or len(log_sha) != 64):
+                or not isinstance(log_sha, str) or len(log_sha) != 64 or not stamp.get("journal_sha256")):
             continue
         current_tree = module_tree_fingerprint(module) if current_tree is None else current_tree
         current_env = gradle_environment(module) if current_env is None else current_env
@@ -1871,12 +1952,15 @@ def verify_green(task, log_arg=None, module_arg=None):
         if dp != log_abs and check_owned_0700_dir(os.path.dirname(md), uid) is None \
                 and check_owned_0700_dir(md, uid) is None:
             candidates.append((dp, True))
-        cov_clean = covering.rsplit(":", 1)[-1]
         for candidate, nofollow_parent in candidates:
             raw = _read_candidate_log(candidate, uid, nofollow_parent=nofollow_parent)
             if raw is None or hashlib.sha256(raw).hexdigest() != log_sha:
                 continue
-            if is_green_gate_output(cov_clean, 0, raw.decode("utf-8", "replace")):
+            jp = candidate + ".journal.jsonl"
+            jraw = _read_candidate_log(jp, uid, nofollow_parent=nofollow_parent) if stamp["journal"] == jp else None
+            journal, why = read_journal(jraw or b"", 0, os.path.join(real_top, module))
+            if (not why and hashlib.sha256(jraw).hexdigest() == stamp["journal_sha256"]
+                    and is_green_gate_output(covering, 0, raw.decode("utf-8", "replace"), journal)):
                 print(f"gauntlet: verified green {clean_task} log for {module} ({candidate})")
                 return 0
     print(no_match)

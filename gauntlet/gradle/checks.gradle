@@ -78,8 +78,16 @@ tasks.register('gauntletInfo') {
     gauntletConfig.stringPropertyNames().findAll { it.startsWith('project.') }.sort().each { key ->
         lines.add("${key} = ${gauntletConfig.getProperty(key)}".toString())
     }
+    def riskBaselineFile = moduleName ? new File(gauntletDir, "config/${moduleName}/risk-baseline.txt")
+            : new File(gauntletDir, 'config/risk-baseline.txt')
     doLast {
         lines.each { println it }
+        def riskBaselineRel = gauntletDir.toPath().relativize(riskBaselineFile.toPath()).toString().replace(File.separator, '/')
+        def riskBaselineEntries = riskBaselineFile.isFile()
+                ? riskBaselineFile.readLines('UTF-8').count { String line -> line.trim() && !line.trim().startsWith('#') }
+                : 0
+        println "risk baseline: ${riskBaselineRel} (${riskBaselineEntries} ${riskBaselineEntries == 1 ? 'entry' : 'entries'}" +
+                (riskBaselineFile.isFile() ? '' : ', missing') + ')'
         println "gate executable: ${gateJavaBin()}"
     }
 }

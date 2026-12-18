@@ -171,16 +171,20 @@ DRY, PIT и Gherkin-мутация проверят пустое множест�
   сборки — фильтр тестов (`test { exclude '**/*IT*' }`, `useJUnitPlatform { excludeTags … }`) →
   запиши каждое в `gauntlet/config/integrity-allowlist.txt` с причиной `pre-existing at install`
   и перечисли в отчёте. Сами тесты и скрипт сборки не трогай.
-- `testCensus` нашёл `INTEGRITY T6 <путь>  compiled but not run by test` — тестовый класс, который задача
+- `testCensus` нашёл `INTEGRITY T6 <путь>:<метод>  T6  # test: not in its test plan` — тестовый метод, который задача
   скомпилировала, но не запустила. Типичные причины: давний фильтр в скрипте сборки (`test { exclude '**/*IT*' }`
   при задаче `integrationTest`, `useJUnitPlatform { excludeTags … }`) или тестовой платформы, TestNG
   `@Test(enabled = false)`, тесты JUnit 4 без движка vintage (они не запускались никогда; движок не добавляй —
   зависимости при установке не меняются), `@TestFactory` без динамических тестов. Запиши каждое в
   `gauntlet/config/integrity-allowlist.txt` (или `gauntlet/config/<module>/`) строкой
-  `<glob пути исходника> T6 # pre-existing at install: <почему>`: один glob на фильтр, когда имена это позволяют
-  (`src/test/java/**/*IT.java T6`), иначе строку на класс. Строку B2 для самого фильтра в скрипте оставь, как
+  `<glob пути исходника>[:<метод>] T6 # pre-existing at install: <почему>`: один glob на фильтр, когда имена это позволяют
+  (`src/test/java/**/*IT.java T6`), иначе строку на файл класса. Строку B2 для самого фильтра в скрипте оставь, как
   раньше. Перечисли в отчёте; тесты и скрипт сборки не трогай. Так же `acceptanceCheck` называет фичу, сценарии
   которой отфильтрованы (`ACCEPTANCE F2 <путь>  X of Y scenario(s) ran`): строка `<glob пути фичи> F2 # …`.
+- `testCensus` нашёл `INTEGRITY T7 …` — тест или класс пропущен (`@Disabled`, условие, `assume*`, Testcontainers без
+  Docker) или прерван, `INTEGRITY T8 …` — упал при `ignoreFailures`. Запиши строкой
+  `<glob пути исходника> T7 # pre-existing at install: <почему>` (T8 — так же) рядом со строкой T1–T5 или B1 того же
+  места: законный пропуск принимают две строки. Перечисли в отчёте.
 - `archTest` перечислил незаявленные подпакеты или рёбра → шаг 3.
 - `test` красный → это не про gauntlet. Если причина в окружении (нужен Docker: в облачной VM
   `service docker start` падает на ulimit — запусти `nohup dockerd --host=unix:///var/run/docker.sock &` и
@@ -191,6 +195,18 @@ DRY, PIT и Gherkin-мутация проверят пустое множест�
 Повторяй до зелёного. В отчёт выпиши фактически проверенную матрицу `project.*`, `gate.java.*` и версий
 инструментов. Просмотри diff манифестов сборки: там только подключение Gauntlet, никаких обновлений версий
 приложения или его зависимостей. Такое обновление прекращает установку и уходит владельцу отдельным решением.
+
+**Базовый список старого долга рисков.** На существующем коде полный прогон (`scope=all`) проверит все триггеры
+рисков и пробы старого кода. Чтобы зафиксировать старый долг в базовом списке до первого PR, выполни в каталоге
+каждой охраняемой сборки `./gradlew riskCensus riskProbes -Pgauntlet.scope=all --continue`, затем из корня репозитория
+`python3 gauntlet/tools/risk_map.py --baseline` (в монорепо для каждого модуля:
+`python3 gauntlet/tools/risk_map.py --baseline --module <модуль>`). Список пишется в
+`gauntlet/config/risk-baseline.txt` (для модуля — `gauntlet/config/<модуль>/risk-baseline.txt`): это **файл
+владельца**, он коммитится в PR установки (проверить число записей: `./gradlew gauntletInfo`). Перед `--baseline`
+прочитай вывод `riskProbes`: строка `riskProbes: the probe test failed before the probe` значит, что тест пробы не
+поднял контекст (профиль, база, Testcontainers). Задай `risk.probe.base` в `gauntlet/config/risks.properties` — базовый
+класс или аннотацию тестов проекта — или, по решению владельца, `risk.probes=off` с `risk.probes.reason` и повтори
+прогон. Без отчёта `riskProbes` того же прогона Gradle `risk_map.py --baseline` отказывает с этой подсказкой.
 
 ## 7. Правила, документы и подключение — последним
 **Правила ежедневной работы.** Заполни места шаблона `gauntlet/RULES.md` фактами проекта: раздел «Проект» — 2–4 строки о
@@ -249,7 +265,12 @@ hardener, reviewer и `checker` — она исполняет карточки �
 - облачные среды для владельца: основная и `<repo> refactor`, их переменные окружения;
 - защита основной ветки для владельца (`gauntlet/README.md`, раздел 5): обязательные проверки `gauntlet` и
   `gauntlet kit unchanged` с источником GitHub Actions, «Require review from Code Owners», без прямых push;
-  владелец `CODEOWNERS` и слияние `CODEOWNERS.gauntlet.new`, если он создан;
+  владелец `CODEOWNERS` и слияние `CODEOWNERS.gauntlet.new`, если он создан. Защита веток есть у публичного
+  репозитория на любом тарифе, у приватного — на GitHub Pro, Team и Enterprise. На GitHub Free у приватного
+  репозитория `GET repos/<owner>/<repo>/branches/main/protection` и `.../rulesets` отвечают 403 «Upgrade to GitHub Pro
+  or make this repository public»: мерж не блокируется, и код-владельцы не работают вовсе — у приватного репозитория
+  они есть с GitHub Pro (GitHub Docs, «About code owners»), `CODEOWNERS` ревьюера не назначает. Владелец сам смотрит
+  PR и перед мержем — `python3 gauntlet/tools/ci_status.py --pr <номер>` (итог `passed`);
 - что не удалось прогнать и почему.
 
 Человек прочитает отчёт и смержит PR — это и есть утверждение установки. После merge он делает обязательными
@@ -257,6 +278,43 @@ hardener, reviewer и `checker` — она исполняет карточки �
 Owners» (`gauntlet/README.md`, раздел 5).
 PR установки проверки `gauntlet kit unchanged` не показывает: в основной ветке ещё нет её workflow. Каждый
 следующий PR обновления набора на ней красный — так задумано: человек читает список файлов и мержит сам.
+
+**Политика Actions для публичного репозитория.** В публичном репозитории GitHub по умолчанию блокирует запуск workflow
+по событию `pull_request_target` (принудительно с 2026-12-02): без своей политики прогон `gauntlet kit` падает со
+`startup_failure`, и обязательная проверка `gauntlet kit unchanged` не появляется на PR. В приватных и внутренних
+репозиториях эта политика не действует. Переводить `.github/workflows/gauntlet-kit.yml` на `pull_request` нельзя: PR
+смог бы отключить проверку правкой файла; сам `gauntlet-kit.yml` код PR не запускает. Владелец разрешает запуск одним
+из двух способов:
+- в интерфейсе GitHub: **Settings → Actions → Policies** → активная политика с областью
+  `.github/workflows/gauntlet-kit.yml` и правилом событий (`restrict_action_events`), разрешающим
+  `pull_request_target`;
+- или командой REST:
+  ```bash
+  gh api --method POST \
+    -H "Accept: application/vnd.github+json" \
+    -H "X-GitHub-Api-Version: 2026-03-10" \
+    repos/<owner>/<repo>/actions/policies \
+    --input - <<'JSON'
+  {
+    "name": "gauntlet kit pull_request_target",
+    "enforcement": "active",
+    "conditions": {
+      "workflow_path": {
+        "include": [".github/workflows/gauntlet-kit.yml"],
+        "exclude": []
+      }
+    },
+    "rules": [
+      {
+        "type": "restrict_action_events",
+        "parameters": {
+          "allowed_events": ["pull_request_target"]
+        }
+      }
+    ]
+  }
+  JSON
+  ```
 
 ## Обновление набора
 На проекте с набором 4.x хуки 4.22 вызывают guard напрямую: до перевода хуков на проверку режима он отказывает
@@ -288,8 +346,17 @@ PR установки проверки `gauntlet kit unchanged` не показ�
      запись ревизии для следующего обновления) из терминала или из сессии облачной среды с
      `GAUNTLET_GUARD=off` и `GAUNTLET_STOP_HOOK=off`. Скрипт заменяет хуки 4.x командами за проверкой режима без
      второй копии, сохраняя хуки пользователя, строку `@gauntlet/CLAUDE.md` корневого `CLAUDE.md` — строкой
-     `@gauntlet/RULES.md` (остальные строки файла не меняются), ставит `CODEOWNERS` (шаг 7).
-  6. Закоммить и запушь.
+     `@gauntlet/RULES.md` (остальные строки файла не меняются), ставит `CODEOWNERS` (шаг 7) с проектными путями
+     `HUMAN_OWNED` из `gauntlet/hooks/guard.py`, которых нет в шаблоне, и называет их.
+  6. При обновлении до 5.1+, если базовый список старого долга `gauntlet/config/risk-baseline.txt` (в монорепо —
+     `gauntlet/config/<модуль>/risk-baseline.txt`) пуст (`kit_update.py --apply` печатает этот шаг), выполни в
+     каталоге сборки `./gradlew riskCensus riskProbes -Pgauntlet.scope=all --continue`, затем из корня
+     `python3 gauntlet/tools/risk_map.py --baseline` (для модуля — `--module <модуль>`). Список — **файл владельца**,
+     включи его в коммит PR обновления (число записей показывает `./gradlew gauntletInfo`). Строка
+     `riskProbes: the probe test failed before the probe` в выводе — задай `risk.probe.base` по тестам проекта или, по
+     решению владельца, `risk.probes=off` с `risk.probes.reason` и повтори прогон: без отчёта `riskProbes` того же
+     прогона `--baseline` отказывает.
+  7. Закоммить и запушь.
 - Дальше — после шага 0, в сессии `daily` (среда без `GAUNTLET_MODE`) по запросу «выполни gauntlet/INSTALL.md»:
   проектные части прежнего `gauntlet/CLAUDE.md` — описание репозитория, таблица источников предметной области, проектные
   правки правил — перенеси в `gauntlet/RULES.md` (разделы «Проект» и «Жёсткие правила»; шаг 7); прежний текст —
@@ -300,8 +367,16 @@ PR установки проверки `gauntlet kit unchanged` не показ�
   копирует) и проверь `python3 gauntlet/adapters/antigravity/agy_hooks.py verify` — проверяет шаблоны и хуки обоих
   режимов (`daily` и `refactor`; ссылки на полный процесс ведут на `gauntlet/adapters/antigravity/refactor.md` и
   `gauntlet/PROCESS.md`).
-- `CLAUDE.md` модулей не меняются.
+- `CLAUDE.md` модулей не меняются. `kit_update.py --stage` под каждым файлом прежнего набора, которого нет в новом,
+  печатает файлы проекта вне `gauntlet/` со ссылками на него (`referred to in …`): поправь их или удали в коммите
+  обновления.
+- При переходе с 4.x удали замороженную обвязку других агентных инструментов: корневой `AGENTS.md`, `.codex/`, `.grok/`
+  и `gauntlet/adapters/{codex,grok,kimi,qwen}/`. Она читает удалённый `gauntlet/CLAUDE.md`, а agy вместе с `GEMINI.md`
+  загружает и корневой `AGENTS.md` с процессом 4.x.
 - Существующие фичи и glue остаются регрессией (шаг 5): `acceptanceTest` гоняет их в `gauntletFast`.
 - Облачные среды и защита основной ветки — как в шагах 7 и 8.
+- Для публичного репозитория проверь политику Actions из шага 8 для `.github/workflows/gauntlet-kit.yml`
+  (разрешение `pull_request_target` в Settings → Actions → Policies или REST): без неё `gauntlet kit` завершается со
+  `startup_failure` и проверка `gauntlet kit unchanged` не появляется на PR.
 - PR обновления меняет файлы набора и красный на `gauntlet kit unchanged` — так задумано: мержит владелец, при защите
   ветки — обходом администратора.

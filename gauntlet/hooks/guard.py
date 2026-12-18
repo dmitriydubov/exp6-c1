@@ -794,7 +794,7 @@ def command_violation(agent, command, ctx, cwd=None, agy=False, whole=None, line
             if unresolvable(expand(log, cwd, ctx.project)) or set_on_the_line(log, whole):
                 return (LOGGED_RUN_LOG_REASON.format(with_backticks(as_written(log, neutral, command))) + " "
                         + UNRESOLVED_PATH_HINT)
-            for target in (log, log + ".stamp.json"):
+            for target in (log, log + ".stamp.json", log + ".journal.jsonl", log + ".quick.journal.jsonl"):
                 reason = write_violation(agent, target, cwd, ctx, protected, read_only, scope,
                                          "writing the --run-logged log " + target)
                 if reason:
@@ -2198,8 +2198,8 @@ def as_written(word, neutral, command):
 
 
 def logged_run_logs(words):
-    """The files `python3 .../stop_gate.py --run-logged <task> --log <file>` may write - the Gradle output, and a
-    stamp next to it: a write like a redirection, judged by the protected paths and the role's scope. Every --log
+    """The files `python3 .../stop_gate.py --run-logged <task> --log <file>` may write - the Gradle output, and the
+    files next to it: a write like a redirection, judged by the protected paths and the role's scope. Every --log
     counts: argparse takes the last one, so a first `--log /tmp/ok.log` must not vouch for a second one. argparse
     takes any unambiguous prefix (--lo, --ru); --log of the reading modes (--verify-green, --verify-ran) is no write.
     The script may be the program itself (`gauntlet/hooks/stop_gate.py --run-logged ...`) or an interpreter's."""

@@ -24,6 +24,7 @@ import org.springframework.web.context.WebApplicationContext;
 public final class RiskProbes {
     static final String MAP = "gauntlet.risk.map";
     static final String REPORT = "gauntlet.risk.probe.report";
+    static final String RUN = "gauntlet.risk.run";
 
     private RiskProbes() {
     }
@@ -74,8 +75,11 @@ public final class RiskProbes {
         }
         report.write(Path.of(property(REPORT)), where, budget, fixtures.present());
         if ("all".equals(map.get("scope"))) {
-            report.writeDebt(Path.of(property(REPORT)), "# riskProbes scope=all head=" + map.get("head") + " module="
-                    + map.get("module"));
+            // the id of the Gradle run (risks.gradle): risk_map.py --baseline takes this report only with the debt of
+            // riskCensus of the same run
+            String run = System.getProperty(RUN, "");
+            report.writeDebt(Path.of(property(REPORT)), "# riskProbes scope=all head=" + map.get("head")
+                    + (run.isBlank() ? "" : " run=" + run) + " module=" + map.get("module"));
         }
         if (report.failed()) {
             throw new AssertionError(report.headline(where) + " - " + Path.of(property(REPORT)).resolve("probes.txt"));

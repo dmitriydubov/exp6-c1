@@ -21,6 +21,7 @@ def buildDirFile = g.buildDirFile
 def javaBin = g.javaBin
 def pathList = g.pathList
 def relativeTo = g.relativeTo
+def gauntletFile = g.gauntletFile
 
 // ------------------------------------------------------------------------------ tests
 
@@ -46,44 +47,88 @@ tasks.register('archTest', Test) {
     mustRunAfter 'test'
 }
 
-// What test and archTest ran, judged by their results rather than by the build script (TestCensus.java): every test
-// class compiled into a task's testClassesDirs must be in its JUnit XML results - finding T6, which only the
-// integrity allowlist accepts. B2 reads the script for filters and stays the early signal; each review round found
-// a form of filter it does not see (a variable, tasks['test'], matching { }, a closure parameter, a filter of the
-// test platform outside the script), and the census sees the effect of all of them - and of a test framework or
-// engine the task does not have (JUnit 4 tests without the vintage engine never run).
+// What test and archTest ran, judged by what the test run recorded rather than by the build script (TestCensus.java):
+// every test method compiled into a task's testClassesDirs must have an outcome of its own in the task's records -
+// finding T6, which only the integrity allowlist accepts. B2 reads the script for filters and stays the early signal;
+// each review round found a form of filter it does not see, and the census sees the effect of all of them, of a filter
+// by method or tag, and of a test framework or engine the task does not have (JUnit 4 tests without the vintage engine
+// never run). JUnit XML names a test by its display name, not by its method: the kit's JUnit Platform listener
+// (gauntlet/census/GauntletCensusListener.java) writes the test plan and every outcome into the task's channel,
+// build/gauntlet/census/<task>/, one file per test JVM. The listener is Java 8 code, compiled by the project's own
+// compiler at the project's level against its JUnit Platform - a project's tests may run on Java 8 - and joins the
+// classpath of test and archTest only, not the test source set's, which riskTest and PIT take. Both tasks keep the
+// configuration cache: what they do at execution touches no project.
 def censusTasks = ['test', 'archTest']
+def censusDir = buildDirFile('gauntlet/census')
+def censusListenerDir = new File(censusDir, 'listener')
+def censusChannel = { String name -> new File(censusDir, name) }
+def compileTests = tasks.named(sourceSets.test.compileJavaTaskName, JavaCompile)
+def censusListener = tasks.register('censusListener', JavaCompile) {
+    group = 'gauntlet'
+    description = 'Compiles the JUnit Platform listener that records what test and archTest ran, for testCensus.'
+    source = files(gauntletFile('census/GauntletCensusListener.java'))
+    // compiled as the test source set is - its compiler and release - so the JVM that runs the tests loads it,
+    // whatever the project sets on compileTestJava alone (test on an older JDK through javaLauncher)
+    javaCompiler = compileTests.flatMap { it.javaCompiler }
+    options.release = compileTests.flatMap { it.options.release }
+    // with the compile classpath of the tests: JUnit's modules declare apiguardian for compilation only, and javac
+    // reading their class files without it warns (unknown enum constant Status.STABLE) - an error under -Werror
+    classpath = configurations.testCompileClasspath + configurations.testRuntimeClasspath
+    destinationDirectory = censusListenerDir
+    options.encoding = 'UTF-8'
+    options.annotationProcessorPath = files()
+    def service = new File(censusListenerDir, 'META-INF/services/org.junit.platform.launcher.TestExecutionListener')
+    doLast {
+        service.parentFile.mkdirs()
+        service.setText('gauntlet.census.GauntletCensusListener\n', 'UTF-8')
+    }
+}
+// and its source and target levels, no lazy properties: read once the build script has set them
+afterEvaluate {
+    censusListener.configure {
+        sourceCompatibility = compileTests.get().sourceCompatibility
+        targetCompatibility = compileTests.get().targetCompatibility
+    }
+}
+censusTasks.each { String name ->
+    tasks.named(name, Test) { Test task ->
+        def channel = censusChannel(name)
+        def taskPath = task.path
+        task.classpath = task.classpath + files(censusListenerDir).builtBy(censusListener)
+        task.outputs.dir(channel).withPropertyName('censusRecords')
+        // the records of this run only: an earlier run's files would stand for tests that did not run now
+        task.doFirst { channel.deleteDir(); channel.mkdirs() }
+        // a path, not an input: the records are an output of the task, and the directory is no part of its cache key
+        task.jvmArgumentProviders.add({ ["-Dgauntlet.census.dir=${channel.absolutePath}".toString(),
+                                         "-Dgauntlet.census.task=${taskPath}".toString()] } as CommandLineArgumentProvider)
+        // the task's path is an input: two Test tasks with the same inputs in one build (alike subprojects) would share
+        // a cache entry, and one would restore the other's records
+        task.inputs.property('censusTask', taskPath)
+    }
+}
 tasks.register('testCensus', Exec) {
     group = 'gauntlet'
-    description = 'Fails when a test class that test or archTest compiled did not run (judged by their JUnit XML results).'
+    description = 'Fails when a test method that test or archTest compiled did not run (judged by what their runs recorded).'
     dependsOn censusTasks
     executable javaBin
     args sourceUtf8, "${tools}/TestCensus.java", '--project-dir', projectDir.absolutePath,
             '--allowlist', configFile('integrity-allowlist.txt').absolutePath
     doFirst {
-        // One results directory for both: a Test run deletes the TEST-*.xml it finds there, so archTest's run took
-        // test's results away (tasks.withType(Test) { reports.junitXml.outputLocation = ... } for a CI collector).
-        def xmlDirs = censusTasks.collect { tasks.getByName(it).reports.junitXml.outputLocation.get().asFile }
-        if (xmlDirs.unique(false).size() < xmlDirs.size()) {
-            throw new GradleException("gauntlet: test and archTest write their JUnit XML into one directory " +
-                    "(${xmlDirs[0]}), and each run deletes the results already there, so the census cannot tell what " +
-                    "test ran. Give each Test task a directory of its own: reports.junitXml.outputLocation = " +
-                    "layout.buildDirectory.dir(\"test-results/\${name}\").")
-        }
         censusTasks.each { name ->
             def task = tasks.getByName(name)
-            // The results on disk are this build's only when the task is part of it: with -x test, or a build script
+            // The records on disk are this build's only when the task is part of it: with -x test, or a build script
             // that takes the task out of the build (startParameter.excludedTaskNames), they are an earlier run's.
             if (!gradle.taskGraph.hasTask(task)) {
                 throw new GradleException("gauntlet: ${task.path} is not part of this build (left out with -x, or by the " +
-                        "build itself), so whether the test classes it compiled ran is unknown. Run the gauntlet with it.")
+                        "build itself), so whether the test methods it compiled ran is unknown. Run the gauntlet with it.")
             }
-            // Without the report Gradle neither writes nor deletes it: the directory keeps an earlier run's results.
-            def xml = task.reports.junitXml
-            if (!xml.required.get()) {
-                throw new GradleException("gauntlet: testCensus judges ${task.path} by its JUnit XML results, and this build " +
-                        "switches them off (reports.junitXml.required = false), so whether its test classes ran is " +
-                        "unknown. Remove that setting.")
+            // The listener is a JUnit Platform listener: JUnit 4 and TestNG run by Gradle's own runners record nothing.
+            if (!(task.options instanceof org.gradle.api.tasks.testing.junitplatform.JUnitPlatformOptions)) {
+                def runner = task.options.class.simpleName.replaceAll(/_Decorated$/, '')
+                throw new GradleException("gauntlet: testCensus judges ${task.path} by what its JUnit Platform run " +
+                        "recorded, and ${task.path} runs its tests with Gradle's own runner (${runner}: useJUnit() or " +
+                        "useTestNG()). Run them on the JUnit Platform: useJUnitPlatform() with the junit-vintage-engine " +
+                        "for JUnit 4 tests, the testng-engine (org.junit.support:testng-engine) for TestNG.")
             }
             // The classes a source set compiles are what the task must run: a build that narrows testClassesDirs
             // (testClassesDirs.asFileTree.matching { exclude ... }, files()) keeps test classes out of the run, and
@@ -117,12 +162,12 @@ tasks.register('testCensus', Exec) {
                     .collectMany { dir -> fileTree(dir) { include '**/*.java' }.files as List }.unique()
                     .findAll { !(it.name in ['package-info.java', 'module-info.java']) && !(it in compileInputs) }
             args '--not-compiled-file', pathList("census-${name}-not-compiled", notCompiled*.absolutePath)
-            // Executed, UP-TO-DATE or FROM-CACHE: the directory holds the results of these very inputs (a run deletes
-            // the TEST-*.xml an earlier one wrote; the filters are inputs). SKIPPED (onlyIf, enabled = false): the
-            // task ran nothing in this build, whatever an earlier run left there.
+            // Executed, UP-TO-DATE or FROM-CACHE: the channel holds the records of these very inputs (a run deletes
+            // what an earlier one wrote; the filters are inputs, the channel an output). SKIPPED (onlyIf, enabled =
+            // false): the task ran nothing in this build, whatever an earlier run left there.
             def outcome = task.state.skipped ? task.state.skipMessage : null
             if (outcome in [null, 'UP-TO-DATE', 'FROM-CACHE']) {
-                args '--results', xml.outputLocation.get().asFile.absolutePath
+                args '--records', censusChannel(name).absolutePath, '--task-path', task.path
             } else {
                 args '--not-run', outcome
             }

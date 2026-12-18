@@ -11,7 +11,7 @@
 ## Гейты
 
 - Локально: `./gradlew gauntletFast` (в `agy` также `mutationGate`) — <зелёный / красный>, <время>, коммит `<sha>`.
-- CI `gauntlet`: <ссылка на прогон> — <результат>.
+- CI `gauntlet`: <ссылка на прогон> — <результат> (при `not-started` — вывод `ci_status.py --pr <n>` и строки локального `stop_gate.py --run-logged gauntlet --timeout 0`, в монорепо — с `--module <каталог>`).
 
 ## Риски
 

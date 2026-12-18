@@ -93,7 +93,10 @@
       "Bash(python3 -B gauntlet/tools/docs_registry.py:*)",
       "Bash(python3 -B \"$(git rev-parse --show-toplevel)/gauntlet/tools/risk_map.py\":*)",
       "Bash(python3 gauntlet/tools/risk_map.py:*)",
-      "Bash(python3 -B gauntlet/tools/risk_map.py:*)"
+      "Bash(python3 -B gauntlet/tools/risk_map.py:*)",
+      "Bash(python3 -B \"$(git rev-parse --show-toplevel)/gauntlet/tools/ci_status.py\":*)",
+      "Bash(python3 gauntlet/tools/ci_status.py:*)",
+      "Bash(python3 -B gauntlet/tools/ci_status.py:*)"
     ],
     "deny": [
       "Bash(gh pr merge:*)",

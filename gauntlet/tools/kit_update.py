@@ -23,17 +23,20 @@ new bundle:
   renamed are renamed in the text of the base and of the project, so a line that differs only in that name merges;
 - a conflict is staged with git's conflict markers and listed: resolve the markers in the stage directory;
 - project files are never written: gauntlet/config/<module>/** and an existing gauntlet/RULES.md. A section of the
-  new rules template the project's rules file lacks (5.0 has no «Классы риска») is named by --stage with the lines
-  of the template to copy by hand: the section and the items of other sections that name it.
+  new rules template the project's rules file lacks (5.0 has no «Классы риска») or whose template lines changed from
+  the installed revision is named by --stage with the lines of the new template to copy by hand.
 --apply refuses while a marker is left or a project file changed since --stage, and otherwise moves the stage into the
 project. Files of the old bundle that the new one no longer has are listed for the owner, not deleted.
 Needs Python 3 and git (git merge-file).
 """
 import argparse
+import difflib
 import hashlib
 import json
 import os
+import posixpath
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -145,15 +148,84 @@ def lines_of(first, last):
     return f"line {first}" if first == last else f"lines {first}-{last}"
 
 
-def rules_notes(project, new):
+def parse_sections(text):
+    """Returns (lines, [(name, start, end, body_start, body_lines)]) for each ## section (1-based)."""
+    lines = text.splitlines()
+    heads = [(n, heading(line)) for n, line in enumerate(lines, 1) if heading(line)]
+    sections = []
+    for k, (start, name) in enumerate(heads):
+        end = heads[k + 1][0] - 1 if k + 1 < len(heads) else len(lines)
+        while end > start and not lines[end - 1].strip():
+            end -= 1
+        sections.append((name, start, end, start + 1, lines[start:end]))
+    return lines, sections
+
+
+def _norm_block(lines):
+    return " ".join(" ".join(lines).split())
+
+
+def changed_sections(ours, old_template, new_template, skip_refs=None):
+    """Sections present in ours, old_template and new_template whose template lines changed between old and new and
+    whose updated items are not yet in ours: [(name, [(first, last, snippet), ...])]."""
+    _, ours_secs = parse_sections(ours)
+    old_lines, old_secs = parse_sections(old_template)
+    new_lines, new_secs = parse_sections(new_template)
+    ours_by_name = {name: body for name, _, _, _, body in ours_secs}
+    old_by_name = {name: (body_start, body) for name, _, _, body_start, body in old_secs}
+    skip_refs = skip_refs or set()
+    found = []
+    for name, _, _, body_start, new_body in new_secs:
+        if name not in ours_by_name or name not in old_by_name:
+            continue
+        old_body_start, old_body = old_by_name[name]
+        if old_body == new_body:
+            continue
+        ours_norm = _norm_block(ours_by_name[name])
+        sm = difflib.SequenceMatcher(None, old_body, new_body)
+        items, seen = [], set()
+        for tag, i1, i2, j1, j2 in sm.get_opcodes():
+            if tag in ("replace", "insert"):
+                for j in range(j1, j2):
+                    n = body_start + j
+                    if not new_lines[n - 1].strip():
+                        continue
+                    first, last = item_of(new_lines, n)
+                    if (first, last) in seen or (name, first, last) in skip_refs:
+                        continue
+                    seen.add((first, last))
+                    snippet = _norm_block(new_lines[first - 1:last])
+                    if snippet and snippet not in ours_norm:
+                        items.append((first, last, snippet))
+            elif tag == "delete":
+                for i in range(i1, i2):
+                    n = old_body_start + i
+                    if not old_lines[n - 1].strip():
+                        continue
+                    first, last = item_of(old_lines, n)
+                    if ("del", first, last) in seen:
+                        continue
+                    seen.add(("del", first, last))
+                    snippet = _norm_block(old_lines[first - 1:last])
+                    if snippet and snippet in ours_norm:
+                        items.append((None, None, f"(removed from template) {snippet}"))
+        if items:
+            found.append((name, items))
+    return found
+
+
+def rules_notes(project, new, old=None):
     """What to copy by hand from the rules template of the new revision into the project's rules file, which the
-    update never writes: one block per section the project's file lacks."""
+    update never writes: one block per section the project's file lacks, plus one block per section whose template
+    content changed between old and new and is not yet in the project's file."""
     ours, template = read(project, RULES), read(new, RULES)
     if ours is None or template is None:
         return []
+    ours_text = ours.decode("utf-8", "replace")
+    new_text = template.decode("utf-8", "replace")
     notes = []
-    for name, first, last, refs in missing_sections(ours.decode("utf-8", "replace"),
-                                                    template.decode("utf-8", "replace")):
+    ref_spans = set()
+    for name, first, last, refs in missing_sections(ours_text, new_text):
         notes.append(f"{RULES} has no section «{name}» of the new revision. kit_update.py does not write the "
                      f"project's rules: copy from the template of the new revision, {os.path.join(new, RULES)}, "
                      f"keeping the project's own rules:")
@@ -161,6 +233,20 @@ def rules_notes(project, new):
         for a, b, section in refs:
             where = f" of the section «{section}»" if section else ""
             notes.append(f"  {lines_of(a, b)}{where}, which name it")
+            if section:
+                ref_spans.add((section, a, b))
+    old_template = read(old, RULES) if old is not None else None
+    if old_template is not None:
+        old_text = old_template.decode("utf-8", "replace")
+        for name, items in changed_sections(ours_text, old_text, new_text, skip_refs=ref_spans):
+            notes.append(f"{RULES}: section «{name}» changed in the new revision's template. kit_update.py does not "
+                         f"write the project's rules: review and copy from {os.path.join(new, RULES)}, "
+                         f"keeping the project's own rules:")
+            for first, last, snippet in items:
+                if first is None:
+                    notes.append(f"  {snippet}")
+                else:
+                    notes.append(f"  {lines_of(first, last)}: {snippet}")
     return notes
 
 
@@ -260,6 +346,23 @@ def old_from_repo(repo, project, work):
              f"{kit.get('revision', '?')} (fetch the repository, or pass --old). Nothing was changed.")
 
 
+def path_to_utf8(path):
+    """Decodes raw filesystem path bytes as UTF-8, preserving non-UTF-8 bytes via surrogateescape."""
+    return os.fsencode(path).decode("utf-8", "surrogateescape")
+
+
+def utf8_to_path(text):
+    """Converts a UTF-8 (surrogateescaped) string from plan.json back into a native filesystem path."""
+    return os.fsdecode(text.encode("utf-8", "surrogateescape"))
+
+
+def configure_stdio():
+    """Configures stdout/stderr as UTF-8 with surrogateescape so Cyrillic text and raw C-locale path bytes survive."""
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="surrogateescape")
+
+
 def stage(args):
     if args.old is None:
         holder = tempfile.mkdtemp(prefix="gauntlet-kit-old-")
@@ -281,7 +384,7 @@ def stage(args):
     if shutil.which("git") is None:
         sys.exit("git is not on PATH (kit_update.py merges with git merge-file). Nothing was changed.")
 
-    plan = {"project": project, "files": [], "skipped": [], "gone": []}
+    plan = {"project": path_to_utf8(project), "files": [], "skipped": [], "gone": []}
     report, conflicts, refused = [], [], []
     work = tempfile.mkdtemp(prefix="gauntlet-kit-update-")
     try:
@@ -321,23 +424,39 @@ def stage(args):
         for line in refused:
             print("  " + line, file=sys.stderr)
         return 1
-    notes = rules_notes(project, new)
+    notes = rules_notes(project, new, old)
     renamed_from = set(RENAMED.values())
-    plan["gone"] = [rel for rel in files(old) if rel.startswith("gauntlet/") and not os.path.exists(os.path.join(new, rel))
-                    and os.path.lexists(os.path.join(project, rel))]
+    dropped = [rel for rel in files(old) if not os.path.exists(os.path.join(new, rel))]
+    plan["gone"] = [rel for rel in dropped if rel.startswith("gauntlet/") and os.path.lexists(os.path.join(project, rel))]
     os.makedirs(stage_dir, exist_ok=True)
-    with open(os.path.join(stage_dir, PLAN), "w", encoding="utf-8") as f:
+    with open(os.path.join(stage_dir, PLAN), "w", encoding="utf-8", errors="surrogateescape") as f:
         json.dump(plan, f, indent=2, ensure_ascii=False)
         f.write("\n")
     for line in report:
         print(line)
+    kit_files = set(files(new))
     if plan["gone"]:
         print("Not in the new kit, left in place (delete them in the update's commit once nothing refers to them):")
         for rel in plan["gone"]:
             print(f"  {rel}" + (" (renamed in the new kit)" if rel in renamed_from else ""))
+            found = referrers(project, rel, kit_files)
+            if found:
+                print(f"    referred to in {', '.join(found)}")
+    # 5.2.2 (contract 16.7): the references go by the files of the old kit the new one lacks, wherever they lie and
+    # whether or not the project still has them
+    referred = [(rel, referrers(project, rel, kit_files)) for rel in dropped if rel not in plan["gone"]]
+    if any(found for _, found in referred):
+        print("Not in the new kit, still referred to:")
+        for rel, found in referred:
+            if found:
+                there = "left in place" if os.path.lexists(os.path.join(project, rel)) else "not in the project"
+                print(f"  {rel} ({there})\n    referred to in {', '.join(found)}")
     for line in notes:
         print(line)
-    apply_cmd = (f"python3 {os.path.abspath(__file__)} --apply {stage_dir} --project {project}")
+    apply_cmd = (
+        f"python3 {shlex.quote(os.path.abspath(__file__))} "
+        f"--apply {shlex.quote(stage_dir)} --project {shlex.quote(project)}"
+    )
     if conflicts:
         print(f"Staged in {stage_dir} with {len(conflicts)} conflict(s); the project was not changed. Resolve the "
               f"markers in:", file=sys.stderr)
@@ -349,14 +468,27 @@ def stage(args):
     return 0
 
 
+def referrers(project, rel, kit_files):
+    """The project's files outside gauntlet/ that name rel (git grep, untracked files too), the kit's own files left
+    out: what still reads a file the new kit no longer has - a module's CLAUDE.md, the frozen files of other agent
+    tools of 4.x (AGENTS.md, .codex/, .grok/). Outside a git repository: nothing to tell."""
+    proc = subprocess.run(["git", "-C", project, "grep", "-l", "-z", "--untracked", "-F", "-e", rel, "--", ".",
+                           ":(exclude)gauntlet/"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    if proc.returncode not in (0, 1):
+        return []
+    names = [n.decode("utf-8", "surrogateescape") for n in proc.stdout.split(b"\0") if n]
+    return sorted(n for n in names if n not in kit_files)
+
+
 def apply(args):
     stage_dir, project = os.path.abspath(args.apply), os.path.abspath(args.project)
     try:
-        with open(os.path.join(stage_dir, PLAN), encoding="utf-8") as f:
+        with open(os.path.join(stage_dir, PLAN), encoding="utf-8", errors="surrogateescape") as f:
             plan = json.load(f)
     except (OSError, ValueError) as e:
         sys.exit(f"--apply {stage_dir}: no stage of kit_update.py --stage ({e}). Nothing was changed.")
-    if os.path.realpath(plan["project"]) != os.path.realpath(project):
+    plan_project = utf8_to_path(plan["project"])
+    if os.path.realpath(plan_project) != os.path.realpath(project):
         sys.exit(f"--apply {stage_dir}: staged for {plan['project']}, not for {project}. Nothing was changed.")
     problems = []
     for entry in plan["files"]:
@@ -392,7 +524,193 @@ def apply(args):
         print("Not in the new kit, left in place: " + ", ".join(plan["gone"]))
     print("Next: GAUNTLET_CODEOWNER=@<owner> bash gauntlet/install.sh (from a terminal, or with GAUNTLET_GUARD=off and "
           "GAUNTLET_STOP_HOOK=off).")
+    print_public_repo_policy_notice(project)
+    print_risk_baseline_notice(project)
     return 0
+
+
+def parse_java_props(path):
+    """Parses a Java Properties file (logical lines with trailing `\\` continuations and escapes); None on error."""
+    if not os.path.isfile(path):
+        return {}
+    try:
+        raw_text = open(path, "rb").read().decode("utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    phys = raw_text.splitlines()
+    logical, i, n = [], 0, len(phys)
+    while i < n:
+        line = phys[i].lstrip(" \t\f")
+        i += 1
+        if not line or line[0] in "#!":
+            continue
+        while True:
+            bs = 0
+            for ch in reversed(line):
+                if ch == "\\":
+                    bs += 1
+                else:
+                    break
+            if bs % 2 == 1:
+                line = line[:-1]
+                if i < n:
+                    line += phys[i].lstrip(" \t\f")
+                    i += 1
+                else:
+                    break
+            else:
+                break
+        logical.append(line)
+
+    def unescape(s):
+        out, k, m = [], 0, len(s)
+        while k < m:
+            ch = s[k]
+            if ch != "\\":
+                out.append(ch)
+                k += 1
+                continue
+            k += 1
+            if k >= m:
+                break
+            esc = s[k]
+            k += 1
+            if esc == "t":
+                out.append("\t")
+            elif esc == "n":
+                out.append("\n")
+            elif esc == "r":
+                out.append("\r")
+            elif esc == "f":
+                out.append("\f")
+            elif esc == "u":
+                hex4 = s[k:k + 4]
+                if len(hex4) < 4 or not re.fullmatch(r"[0-9A-Fa-f]{4}", hex4):
+                    raise ValueError("bad unicode escape")
+                out.append(chr(int(hex4, 16)))
+                k += 4
+            else:
+                out.append(esc)
+        return "".join(out)
+
+    res = {}
+    try:
+        for line in logical:
+            k, m = 0, len(line)
+            while k < m:
+                if line[k] == "\\":
+                    k += 2
+                elif line[k] in " \t\f=:":
+                    break
+                else:
+                    k += 1
+            key = unescape(line[:k])
+            while k < m and line[k] in " \t\f":
+                k += 1
+            if k < m and line[k] in "=:":
+                k += 1
+                while k < m and line[k] in " \t\f":
+                    k += 1
+            res[key] = unescape(line[k:]).strip()
+    except ValueError:
+        return None
+    return res
+
+
+def project_modules(project):
+    """Guarded build directories from gauntlet/config/gauntlet.properties (normalized; ['.'] when module= is empty)."""
+    props = os.path.join(project, "gauntlet", "config", "gauntlet.properties")
+    parsed = parse_java_props(props)
+    if not parsed:
+        return ["."]
+    raw_value = parsed.get("module", "")
+    dirs = []
+    for item in raw_value.split(","):
+        cleaned = item.strip().strip("/")
+        if not cleaned:
+            continue
+        norm = posixpath.normpath(cleaned)
+        norm = "." if norm in ("", ".") else norm
+        if norm not in dirs:
+            dirs.append(norm)
+    return dirs or ["."]
+
+
+def baseline_entry_count(path):
+    """Number of active (non-empty, non-comment) entries in a risk-baseline.txt file; 0 when missing."""
+    if not os.path.isfile(path):
+        return 0
+    try:
+        with open(path, encoding="utf-8") as f:
+            return sum(1 for line in f if line.strip() and not line.lstrip().startswith("#"))
+    except (OSError, UnicodeDecodeError):
+        return 0
+
+
+def print_risk_baseline_notice(project):
+    """Prints the risk-baseline creation step for any guarded build whose risk-baseline.txt is empty or missing."""
+    empty = []
+    for mod in project_modules(project):
+        rel = "gauntlet/config/risk-baseline.txt" if mod == "." else f"gauntlet/config/{mod}/risk-baseline.txt"
+        if baseline_entry_count(os.path.join(project, rel)) == 0:
+            empty.append((mod, rel))
+    if not empty:
+        return
+    print("Risk baseline is empty - record pre-existing risk debt (owner file, commit in the update PR; step 1 may exit "
+          "non-zero while recording debt):")
+    for mod, rel in empty:
+        gradle_cmd = ("./gradlew riskCensus riskProbes -Pgauntlet.scope=all --continue" if mod == "."
+                      else f"(cd {shlex.quote(mod)} && ./gradlew riskCensus riskProbes -Pgauntlet.scope=all --continue)")
+        base_cmd = ("python3 gauntlet/tools/risk_map.py --baseline" if mod == "."
+                    else f"python3 gauntlet/tools/risk_map.py --baseline --module {shlex.quote(mod)}")
+        print(f"  {rel}:")
+        print(f"    1. {gradle_cmd}")
+        print(f"    2. {base_cmd}")
+
+
+def repo_visibility(project):
+    """Returns 'public', 'private', or 'unknown' via `gh api repos/{owner}/{repo}` without failing on offline/no gh."""
+    if shutil.which("gh") is None:
+        return "unknown"
+    try:
+        r = subprocess.run(
+            ["gh", "api", "repos/{owner}/{repo}"],
+            cwd=project, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+    if r.returncode != 0:
+        return "unknown"
+    try:
+        data = json.loads(r.stdout.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return "unknown"
+    if not isinstance(data, dict):
+        return "unknown"
+    vis = data.get("visibility")
+    priv = data.get("private")
+    if vis in ("private", "internal") or priv is True:
+        return "private"
+    if vis == "public" or priv is False:
+        return "public"
+    return "unknown"
+
+
+def print_public_repo_policy_notice(project):
+    """Prints the GitHub Actions policy step for gauntlet-kit.yml on public repositories (or conditionally without gh)."""
+    vis = repo_visibility(project)
+    if vis == "public":
+        print("Public repository detected: configure a GitHub Actions policy for .github/workflows/gauntlet-kit.yml "
+              "allowing pull_request_target (Settings -> Actions -> Policies, or REST POST "
+              "/repos/{owner}/{repo}/actions/policies with X-GitHub-Api-Version: 2026-03-10 - see gauntlet/INSTALL.md, "
+              "step 8); without it, `gauntlet kit unchanged` will not start on PRs.")
+    elif vis == "unknown":
+        print("If this repository is public on GitHub: configure a GitHub Actions policy for "
+              ".github/workflows/gauntlet-kit.yml allowing pull_request_target (Settings -> Actions -> Policies, or "
+              "REST POST /repos/{owner}/{repo}/actions/policies with X-GitHub-Api-Version: 2026-03-10 - see "
+              "gauntlet/INSTALL.md, step 8); without it, `gauntlet kit unchanged` will not start on PRs. Private and "
+              "internal repositories do not need this.")
 
 
 def record_known(project, known):
@@ -426,6 +744,7 @@ def record_known(project, known):
 
 
 def main():
+    configure_stdio()
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--stage", help="directory to stage the update in (new or empty, outside the project)")
     ap.add_argument("--apply", help="a stage directory to move into the project")

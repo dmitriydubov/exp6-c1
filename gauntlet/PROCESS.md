@@ -22,7 +22,7 @@ Spring JDBC и H2 (режим PostgreSQL). Пакеты, инварианты и
 
 Область — diff к `baseRef` плюс незакоммиченное (`gauntlet.properties`). При заданном `module` запускай гейт из
 каталога модуля (`--continue`; оверлей, отчёты, фичи — `REFERENCE.md`, 1). Гейт — `stop_gate.py --run-logged <задача>`
-(штамп, `> Task …`, падения): долгий — `run_in_background` (без `nohup`/`&`); основной агент: закончи ход и жди
+(штамп, журнал, падения): долгий — `run_in_background` (без `nohup`/`&`); основной агент: закончи ход и жди
 уведомления без циклов (`tail -F`, `sleep`), сабагент ждёт свой прогон, не заканчивая ход; `specifier`, `hardener`,
 `reviewer` — на переднем плане (`REFERENCE.md`, 1).
 
@@ -107,7 +107,7 @@ Spring JDBC и H2 (режим PostgreSQL). Пакеты, инварианты и
    `~/.gradle/init.d`, …) — человека; полный перечень — `REFERENCE.md`, 3. Отказ проверки не обходи:
    остановись и объясни.
 2. **Никогда не ослабляй проверку**: никаких `@Disabled`/`@Ignore`, `CHECKSTYLE:OFF`/`NOPMD`, фильтров тестов,
-   `enabled = false`, `-x` и ослабленных assert'ов (полный перечень, расшифровка `T6` и `without running` —
+   `enabled = false`, `-x` и ослабленных assert'ов (полный перечень, расшифровка T6–T9 и `without running` —
    `REFERENCE.md`, 3).
 3. **Фичи — спецификация** (`<module>/src/acceptanceTest/resources/features/`, `# language: ru`). Пишет только
    `specifier`, утверждает человек в чате; код подстраивается под спецификацию, а не наоборот.

@@ -32,7 +32,7 @@ modules=$(sed -En 's#^[[:space:]]*module([[:space:]]*[=:][[:space:]]*|[[:space:]
 for required in gauntlet/claude/settings.json gauntlet/claude/agents/specifier.md gauntlet/claude/agents/hardener.md \
                 gauntlet/claude/agents/reviewer.md gauntlet/claude/agents/checker.md gauntlet/ci/gauntlet.yml \
                 gauntlet/ci/gauntlet-kit.yml gauntlet/tools/report_check.py gauntlet/tools/prose_check.py \
-                gauntlet/tools/symbol_map.py gauntlet/tools/docs_registry.py gauntlet/tools/risk_map.py gauntlet/risks.md \
+                gauntlet/tools/symbol_map.py gauntlet/tools/docs_registry.py gauntlet/tools/risk_map.py gauntlet/tools/ci_status.py gauntlet/risks.md \
                 gauntlet/hooks/mode.sh gauntlet/hooks/session_start.sh gauntlet/RULES.md gauntlet/REFACTOR.md \
                 gauntlet/prompts/task-card.md gauntlet/prompts/review.md gauntlet/templates/task-card.md \
                 gauntlet/templates/pr-body.md gauntlet/templates/CODEOWNERS \
@@ -559,6 +559,56 @@ if [ -n "$codeowner" ]; then
 else
   cp gauntlet/templates/CODEOWNERS "$rendered"
 fi
+# 5.2.2: the paths the owner added to HUMAN_OWNED of gauntlet/hooks/guard.py (a CI file, a workflow of the project) are
+# guarded on GitHub too: each one the template lacks gets a line of its own, and the install names them. A path that
+# CODEOWNERS cannot hold literally gets no line and is named (contract 14.7): GitHub's docs ("About code owners",
+# CODEOWNERS syntax) confirm no escape of a space, * or ? and say the escape of a leading #, ! and [ ] do not work.
+# Python writes the lines itself - a path is never split on its line breaks (contract 15.7) - and reads the literal
+# additions HUMAN_OWNED += (...) in order; an expression it cannot read is named with its line, and so is a change of
+# HUMAN_OWNED below the top level of the module (16.7). A path with a control character of Unicode gets no line.
+python3 -I - gauntlet/hooks/guard.py gauntlet/templates/CODEOWNERS "$rendered" "${codeowner:-@<owner>}" <<'PY' || true
+import ast, re, sys, unicodedata
+guard, template, rendered, owner = sys.argv[1:5]
+owned = []
+tree = ast.parse(open(guard, encoding="utf-8").read())
+def changes(node):
+    targets = node.targets if isinstance(node, ast.Assign) else [node.target] if isinstance(
+        node, (ast.AugAssign, ast.AnnAssign)) and getattr(node, "value", None) is not None else []
+    return any(getattr(t, "id", None) == "HUMAN_OWNED" for t in targets)
+for node in ast.walk(tree):
+    if changes(node) and node not in tree.body:
+        print(f"  CODEOWNERS: HUMAN_OWNED at gauntlet/hooks/guard.py:{node.lineno} changes below the top level - its "
+              "paths are not read; guard them on GitHub by hand")
+for node in tree.body:
+    if not changes(node):
+        continue
+    try:
+        value = list(ast.literal_eval(node.value))
+    except (ValueError, TypeError, SyntaxError):
+        print(f"  CODEOWNERS: HUMAN_OWNED at gauntlet/hooks/guard.py:{node.lineno} is no literal tuple - its paths are "
+              "not read; guard them on GitHub by hand")
+        continue
+    owned = owned + value if isinstance(node, ast.AugAssign) and isinstance(node.op, ast.Add) else value
+listed = {line.split()[0] for line in open(template, encoding="utf-8")
+          if line.strip() and not line.lstrip().startswith("#")}
+named, unwritten = [], []
+for path in dict.fromkeys(p for p in owned if isinstance(p, str)):
+    if path == ".git/" or "/" + path in listed:
+        continue
+    if re.search(r"[\s*?\[\\!]", path) or path.startswith("#") or any(unicodedata.category(c) == "Cc" for c in path):
+        unwritten.append("".join(c if c.isprintable() else repr(c)[1:-1] for c in path))
+    else:
+        named.append(path)
+if named:
+    with open(rendered, "a", encoding="utf-8") as f:
+        f.write("\n# the project's paths of HUMAN_OWNED in gauntlet/hooks/guard.py\n")
+        f.writelines(f"/{path} {owner}\n" for path in named)
+    print("  CODEOWNERS: the project's paths of HUMAN_OWNED in gauntlet/hooks/guard.py - " + ", ".join(named))
+if unwritten:
+    print(f"  CODEOWNERS: no line for {', '.join(unwritten)} of HUMAN_OWNED in gauntlet/hooks/guard.py - CODEOWNERS "
+          "cannot hold them literally (a space, a control character, *, ?, [, ! or a leading #); guard them on GitHub "
+          "by hand")
+PY
 # the real directory of a path (docs/ may be a symbolic link), to delete nothing outside the project
 inside_project() {
   local real
@@ -689,7 +739,7 @@ else
   printf '@gauntlet/RULES.md\n' > CLAUDE.md
   echo "  added  CLAUDE.md"
 fi
-chmod +x gauntlet/hooks/*.py gauntlet/hooks/*.sh gauntlet/tools/report_check.py gauntlet/tools/prose_check.py gauntlet/tools/symbol_map.py gauntlet/tools/docs_registry.py gauntlet/tools/turbo.py gauntlet/tools/risk_map.py gauntlet/install.sh 2>/dev/null || true
+chmod +x gauntlet/hooks/*.py gauntlet/hooks/*.sh gauntlet/tools/report_check.py gauntlet/tools/prose_check.py gauntlet/tools/symbol_map.py gauntlet/tools/docs_registry.py gauntlet/tools/turbo.py gauntlet/tools/risk_map.py gauntlet/tools/ci_status.py gauntlet/install.sh 2>/dev/null || true
 rm -rf gauntlet/claude gauntlet/ci
 echo "  moved  gauntlet/claude and gauntlet/ci into place (sources removed)"
 
@@ -713,3 +763,46 @@ copy gauntlet/adapters/antigravity/project/ into the repository root and run ver
   env -u GAUNTLET_GUARD python3 -I gauntlet/adapters/antigravity/agy_hooks.py verify
 AGY
 fi
+python3 - <<'PY' || true
+import json, shutil, subprocess
+
+def repo_visibility():
+    if shutil.which("gh") is None:
+        return "unknown"
+    try:
+        r = subprocess.run(
+            ["gh", "api", "repos/{owner}/{repo}"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+    if r.returncode != 0:
+        return "unknown"
+    try:
+        data = json.loads(r.stdout.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return "unknown"
+    if not isinstance(data, dict):
+        return "unknown"
+    vis = data.get("visibility")
+    priv = data.get("private")
+    if vis in ("private", "internal") or priv is True:
+        return "private"
+    if vis == "public" or priv is False:
+        return "public"
+    return "unknown"
+
+vis = repo_visibility()
+if vis == "public":
+    print("\nPublic repository detected: configure a GitHub Actions policy for .github/workflows/gauntlet-kit.yml "
+          "allowing\npull_request_target (Settings -> Actions -> Policies, or REST POST "
+          "/repos/{owner}/{repo}/actions/policies with\nX-GitHub-Api-Version: 2026-03-10 - see gauntlet/INSTALL.md, "
+          "step 8); without it, `gauntlet kit unchanged` will not\nstart on PRs.")
+elif vis == "unknown":
+    print("\nIf this repository is public on GitHub: configure a GitHub Actions policy for "
+          ".github/workflows/gauntlet-kit.yml\nallowing pull_request_target (Settings -> Actions -> Policies, or REST "
+          "POST /repos/{owner}/{repo}/actions/policies\nwith X-GitHub-Api-Version: 2026-03-10 - see "
+          "gauntlet/INSTALL.md, step 8); without it, `gauntlet kit unchanged` will\nnot start on PRs. Private and "
+          "internal repositories do not need this.")
+PY

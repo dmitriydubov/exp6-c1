@@ -36,13 +36,15 @@
    `python3 -B "$(git rev-parse --show-toplevel)/gauntlet/hooks/stop_gate.py" --run-logged gauntletFast`.
    В `run_command` — числовой `WaitMsBeforeAsync` не меньше `10000`, без `IsDaemon` и без ухода в фон (`nohup`,
    `setsid`, `disown`, `&`). При переходе в фон жди конца через `manage_task` (`status`, без `send_input`), не
-   заканчивая ход. К отчёту приложи строки `> Task` и `BUILD …` из лога (1-я строка вывода — путь) и
-   `grep -E '^> Task |BUILD (SUCCESSFUL|FAILED)|^(gauntlet|riskCensus|riskProbes|mutationGate|PIT summary)(:| scope:) ' <лог>`.
+   заканчивая ход. К отчёту приложи сводку `--run-logged` (строки после пути лога, последняя — `exit code: …`) и
+   `grep -E 'BUILD (SUCCESSFUL|FAILED)|^(gauntlet|riskCensus|riskProbes|mutationGate|PIT summary)(:| scope:) ' <лог>`.
    Без них отчёт — «не проверено».
 4. **Перед PR и CI:** после зелёного `gauntletFast` выполни
    `python3 -B "$(git rev-parse --show-toplevel)/gauntlet/hooks/stop_gate.py" --run-logged mutationGate --timeout 3300`.
-   После открытия PR дождись итога CI (`gh pr checks --watch`); красное чини в той же ветке и сессии, снова
-   `gauntletFast` (и `mutationGate` при правке логики), push и ожидание CI.
+   После открытия PR дождись CI (`gh pr checks --watch`) и проверь `python3 gauntlet/tools/ci_status.py --pr <n>`:
+   `failed` — чини в ветке (`gauntletFast`, `mutationGate`, push); `not-started` — локальный
+   `stop_gate.py --run-logged gauntlet --timeout 0` (в монорепо — с `--module <каталог>` для каждой изменённой сборки),
+   итоги и `ci_status.py` в «Гейты» PR (`REFERENCE.md`).
 5. **PR:** `gh pr create` по `gauntlet/templates/pr-body.md`, со строкой метрики
    `python3 gauntlet/tools/risk_map.py --metric --first <sha>` (в монорепозитории — с `--module <модуль>`). Не мержи и
    не проси мержить.

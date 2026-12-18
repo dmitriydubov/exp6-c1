@@ -444,8 +444,8 @@ def check_foreground_gate(cmd, args):
             f"[gauntlet agy] гейты запускаются на переднем плане (решение 2.13): для задачи {gate_task} укажи в "
             f"run_command числовой параметр WaitMsBeforeAsync не меньше {GATE_MIN_WAIT_MS} (максимум agy "
             f"{AGY_VERSION} — {GATE_MIN_WAIT_MS} мс) без IsDaemon; если прогон длится дольше 10 с и переходит в "
-            f"фоновую задачу, дождись завершения через manage_task(Action=\"status\") и приложи строки `> Task` и "
-            f"`BUILD …`"
+            f"фоновую задачу, дождись завершения через manage_task(Action=\"status\") и приложи сводку "
+            f"`--run-logged`"
         )
     return None
 

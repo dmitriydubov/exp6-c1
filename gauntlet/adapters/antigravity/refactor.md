@@ -84,7 +84,7 @@
   прогоне наблюдали пропуск `Stop`, когда ход `hardener`'а оборвался отказом разрешения `denied_actions`): как страховку
   после `hardener` выполни сам `python3 -B "$(git rev-parse --show-toplevel)/gauntlet/hooks/stop_gate.py"
   --run-logged mutationGate --timeout 3300` по правилу переднего плана (раздел 3,
-  `WaitMsBeforeAsync: 10000` + `manage_task` `status`) и приложи строки `> Task` и `BUILD …` из лога из 1-й строки
+  `WaitMsBeforeAsync: 10000` + `manage_task` `status`) и приложи сводку `--run-logged` из лога из 1-й строки
   вывода (окончательно решает CI). Вместо `SubagentHandback` на шаге 7 сохрани
   ответ `reviewer` в `/tmp/reviewer-report.md`, запусти
   `python3 -B "$(git rev-parse --show-toplevel)/gauntlet/tools/report_check.py" --reviewer /tmp/reviewer-report.md`,
@@ -113,18 +113,18 @@
   (`gauntlet*`, `mutationGate`, `gherkinMutation`, `acceptanceTest`, `test`) всегда задавай числовой `WaitMsBeforeAsync`
   не меньше `10000` (максимум `agy`) без `IsDaemon` и без ухода в фон (`&`, `nohup`, `setsid`, `disown`). При переходе
   гейта в фоновую задачу дождись её конца через `manage_task` (`Action: "status"`, без `send_input`),
-  не заканчивая ход (#1044), и приложи строки `> Task` и `BUILD …`. Отчёт без этих строк — «не проверено».
+  не заканчивая ход (#1044), и приложи сводку `--run-logged`. Отчёт без неё — «не проверено».
 
 ## 3. Перед словом «готово» (всегда; при неработающих хуках — единственная опора)
 
 1. Выполни сам на переднем плане (из каталога модуля, если задан `module`)
    `python3 -B "$(git rev-parse --show-toplevel)/gauntlet/hooks/stop_gate.py" --run-logged gauntletFast`
-   и приложи к отчёту вывод `grep -E '^> Task |BUILD (SUCCESSFUL|FAILED)|^(gauntlet|riskCensus|riskProbes)(:| scope:) ' <путь лога из 1-й строки>` — строка
-   `> Task …` у каждой задачи гейта (задачу без неё называет сам `stop_gate.py`) и итог;
+   и приложи к отчёту вывод `grep -E 'BUILD (SUCCESSFUL|FAILED)|^(gauntlet|riskCensus|riskProbes)(:| scope:) ' <путь лога из 1-й строки>` — итог; задачу
+   гейта, которую Gradle не выполнил, по журналу исходов задач называет сам `stop_gate.py`;
    рядом — `git rev-parse --short HEAD` и `git status --short | wc -l`. Для `hardener` то же с
    `--run-logged mutationGate --timeout 3300`, в финале (шаг 8) — с
    `--run-logged gauntlet --timeout 0` (`--timeout 0` — без лимита времени).
-2. Нет строк `> Task …` и `BUILD …` (или не дождался фоновой задачи через `manage_task` `status`) — отчёт считается
+2. Нет сводки `--run-logged` (или не дождался фоновой задачи через `manage_task` `status`) — отчёт считается
    «не проверено»; есть `FAILED` или прогон старше последней правки — гейт не пройден, «готово» писать нельзя.
 3. Окончательно решает CI (`gauntlet` и `gauntlet kit unchanged` на PR).
 4. Классы риска — карта, метки и отказы по `gauntlet/RULES.md` («Классы риска») и `gauntlet/risks.md`; `riskCensus` и

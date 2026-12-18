@@ -307,6 +307,8 @@ def computeMutantEnvStamp = { Test runTask ->
             trackedEnv.add(k)
         }
     }
+    // 5.3.1: the journal of task outcomes is a new file on every run - not in the stamp of the verified run
+    trackedEnv.remove('GAUNTLET_TASK_JOURNAL')
     trackedEnv.each { String envKey ->
         def present = runTask.environment.containsKey(envKey)
         md.update("ENV:${envKey}:${present ? 'SET=' + (runTask.environment[envKey] ?: '') : 'UNSET'}\n".getBytes('UTF-8'))

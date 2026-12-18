@@ -34,7 +34,7 @@ hooks:
    --timeout 3300` (из каталога модуля, если задан `module`; путь лога печатается первой строкой вывода, `--log`
    необязателен), с `WaitMsBeforeAsync: 10000` (без `IsDaemon`): если прогон длится дольше 10 с и переходит в фоновую
    задачу `agy`, дождись его завершения через `manage_task` (`Action: "status"`) и не заканчивай ход, пока прогон идёт
-   (`gauntlet/adapters/antigravity/refactor.md`, раздел 2, «Запуск гейтов»). Приложи `grep -E '^> Task |BUILD (SUCCESSFUL|FAILED)|^mutationGate: |^PIT summary: |^gauntlet(:| scope:) ' <путь лога из 1-й строки>`.
+   (`gauntlet/adapters/antigravity/refactor.md`, раздел 2, «Запуск гейтов»). Приложи сводку `--run-logged` и `grep -E 'BUILD (SUCCESSFUL|FAILED)|^mutationGate: |^PIT summary: |^gauntlet(:| scope:) ' <путь лога из 1-й строки>`.
    «SubagentStop hook (`.claude/settings.json`, matcher hardener)» здесь — Stop-хук роли в
    `./hooks.json` (`agy_hooks.py` → `stop_gate.py --task mutationGate`); зелёный прогон `--run-logged` на том же
    содержимом и с тем же окружением Gradle он засчитывает как свой и PIT заново не запускает. Красный `mutationGate` —

@@ -2110,7 +2110,7 @@ def build_map(project, base=None, head=None, everything=False):
                     for cls in sorted(off, key=CLASS_ORDER.get)]
     ordered = [t for t in ordered if t["class"] not in off]
     scope = probe_scope(java_files, ctx, changes)
-    return ordered, scope, probe_settings(project, java_files, ctx["columns"], scope), switched_off
+    return ordered, scope, probe_settings(project, java_files, ctx["columns"], scope, ctx), switched_off
 
 
 def mark_overloads(found):
@@ -2200,9 +2200,87 @@ def long_number_digits(columns, java_files):
     return min(max([low] + [w + 1 for w in widest]), high)
 
 
-def probe_settings(project, java_files, columns, scope):
+ROUTER_FUNCTION = re.compile(r"\bRouterFunctions?\b")
+# annotations of a class that make it no controller: Spring's other stereotypes and configuration, Lombok, Java's own
+NOT_CONTROLLER = frozenset({
+    "Component", "Service", "Repository", "Configuration", "ConfigurationProperties", "SpringBootApplication",
+    "Profile", "Primary", "Lazy", "Scope", "Order", "DependsOn", "Validated", "Transactional", "Import",
+    "Slf4j", "Log", "Log4j2", "CommonsLog", "Getter", "Setter", "Data", "Value", "Builder", "SuperBuilder",
+    "NoArgsConstructor", "AllArgsConstructor", "RequiredArgsConstructor", "ToString", "EqualsAndHashCode",
+    "Deprecated", "SuppressWarnings", "FunctionalInterface",
+})
+CLASS_ANNOTATION = re.compile(r"@\s*((?:[\w$]+\s*\.\s*)*[\w$]+)")
+SUPERTYPES = re.compile(r"\b(?:extends|implements)\s+([^{]+?)(?=\s+(?:extends|implements|permits)\b|\s*$)")
+
+
+def has_handlers(java_files, ctx):
+    """Whether src/main/java of the build has a Spring MVC handler for riskProbes to probe (5.2.2, contract 14.5): a
+    method with a mapping in a class - not an interface - that is a controller, or a functional route (RouterFunction).
+    The mapping may sit on the class, on a class it extends or on an interface it implements; the class is a controller
+    by a known stereotype (composed in this build too) or by an annotation this build does not declare and that is no
+    known other stereotype - a composed one of another module or a dependency: unknown, so the probe runs. An empty
+    controller has no handler, nor has an interface of a client (@FeignClient) without a class of its own. A build
+    without any - a library or a worker module - started the application over all the code and failed before the
+    probe."""
+    main = [jf for rel, jf in java_files.items() if rel.startswith(JAVA_ROOT)]
+    if any(ROUTER_FUNCTION.search(jf.masked) for jf in main):
+        return True
+    types = {}                                  # 5.2.2 (contract 15.5): a simple name may stand for several types
+    for jf in main:
+        for t in jf.types:
+            types.setdefault(t["simple"], []).append((jf, t))
+    declared = {t["binary"].replace("$", ".") for jf in java_files.values() for t in jf.types if t["annotation_type"]}
+
+    def full_names(jf, name):
+        """The qualified names a name in jf may stand for, in Java's order (5.2.2, contract 16.5): its first part a type
+        of jf, an import, else of jf's package or of a package of a wildcard import - then the rest, a nested type
+        (Api.Ping); a qualified name stays as it is."""
+        first, _, rest = name.partition(".")
+        tail = f".{rest}" if rest else ""
+        local = [t["binary"].replace("$", ".") for t in jf.types if t["simple"] == first]
+        if local or first in jf.imports:
+            return [f + tail for f in local] or [jf.imports[first] + tail]
+        return [f"{p}.{name}" if p else name for p in (jf.package, *jf.wildcard_imports)] + ([name] if rest else [])
+
+    def resolve(jf, name):
+        """The types of src/main/java a name in jf means: the first of full_names that is one - none of another
+        package that no import names (15.5, 16.5)."""
+        found = types.get(name.split(".")[-1], [])
+        for full in full_names(jf, name):
+            hit = [c for c in found if c[1]["binary"].replace("$", ".") == full]
+            if hit:
+                return hit
+        return []
+
+    def mapped(jf, t, seen):
+        if t["binary"] in seen:
+            return False
+        seen.add(t["binary"])
+        if any(m["type"] is t and ctx["mapping"].search(m.get("header", "")) for m in jf.methods) or any(
+                st["type"] is t and ctx["mapping"].search(jf.masked[st["start"]:st["end"]]) for st in jf.statements):
+            return True                         # a method with a body, or an abstract one (an interface's)
+        heads = TYPE_RE.split(t["header"], maxsplit=1)
+        supers = SUPERTYPES.findall(heads[-1].strip()) if len(heads) > 1 else []
+        return any(mapped(sjf, st, seen) for group in supers for s in re.sub(r"<[^<>]*>", "", group).split(",")
+                   for sjf, st in resolve(jf, re.sub(r"<.*", "", s).strip()))
+
+    for jf in main:
+        for t in jf.types:
+            if t["annotation_type"] or t["keyword"] not in ("class", "record"):
+                continue
+            prefix = TYPE_RE.split(t["header"], maxsplit=1)[0]
+            # an annotation declared in this build by its full name (16.5): a same-named one elsewhere stays unknown
+            unknown = [q for q in (re.sub(r"\s", "", a) for a in CLASS_ANNOTATION.findall(prefix))
+                       if q.split(".")[-1] not in NOT_CONTROLLER and declared.isdisjoint(full_names(jf, q))]
+            if (ctx["controller"].search(t["header"]) or unknown) and mapped(jf, t, set()):
+                return True
+    return False
+
+
+def probe_settings(project, java_files, columns, scope, ctx=None):
     """What riskProbes needs (gauntlet/risks.md, "Пробы"): the owner's switches and exclusions of
-    gauntlet/config/risks.properties, checked here once for every risk gate, and the application to start."""
+    gauntlet/config/risks.properties, checked here once for every risk gate, the application to start and whether the
+    build has a handler to probe."""
     risks = project.risks
     switch, reason = risks.get("risk.probes", "").strip(), risks.get("risk.probes.reason", "").strip()
     if switch not in ("", "on", "off"):
@@ -2230,6 +2308,7 @@ def probe_settings(project, java_files, columns, scope):
     return {"off": reason if switch == "off" else None, "budgetMs": int(budget), "exclude": excluded,
             "application": application, "applications": applications, "package": package,
             "base": risks.get("risk.probe.base", "").strip() or None, "scope": scope,
+            "handlers": True if ctx is None else has_handlers(java_files, ctx),
             "digits": long_number_digits(columns, java_files)}
 
 
@@ -2283,11 +2362,46 @@ def read_records(dirs):
 
 
 def read_coverage(path):
+    """{class: {source file under its package (com/example/Foo.java): {line: covered instructions}}} of the JaCoCo XML
+    reports riskCoverage writes per risk class (<path>/<class>.xml): the lines the passing tests tagged with that class
+    executed. A class without a report executed nothing."""
+    if not path or not os.path.exists(path):
+        return {}
+    if not os.path.isdir(path):
+        raise UsageError(f"--coverage {path}: a directory of the JaCoCo reports per risk class (riskCoverage, "
+                         f"<class>.xml), not one report - a report of all the risk-* tests cannot tell whose line it is")
+    return {cls: read_report(os.path.join(path, f"{cls}.xml")) for cls in CLASSES
+            if os.path.isfile(os.path.join(path, f"{cls}.xml"))}
+
+
+def read_notes(dirs):
+    """What the listener noted next to the records (coverage/notes-*.txt): the windows of tests run in parallel whose
+    lines lost a class ("shared N"), why the JaCoCo agent was missing ("no-agent <why>"), and each parallel switch in
+    effect in a test JVM ("parallel <key>", 5.2.2, contract 16.1) - [(the directory's name, the key)]."""
+    shared, missing, parallel = 0, [], []
+    for d in dirs:
+        folder = os.path.join(d, "coverage")
+        if not os.path.isdir(folder):
+            continue
+        for name in sorted(os.listdir(folder)):
+            if not (name.startswith("notes-") and name.endswith(".txt")):
+                continue
+            with open(os.path.join(folder, name), encoding="utf-8", errors="replace") as f:
+                for line in f.read().splitlines():
+                    kind, _, value = line.partition(" ")
+                    if kind == "shared" and value.strip().isdigit():
+                        shared += int(value.strip())
+                    elif kind == "no-agent" and value.strip() not in missing:
+                        missing.append(value.strip())
+                    elif kind == "parallel" and (os.path.basename(os.path.normpath(d)), value.strip()) not in parallel:
+                        parallel.append((os.path.basename(os.path.normpath(d)), value.strip()))
+    return shared, missing, parallel
+
+
+def read_report(path):
     """{source file under its package (com/example/Foo.java): {line: covered instructions}} of a JaCoCo XML report."""
     import xml.etree.ElementTree as ElementTree
     lines = {}
-    if not path or not os.path.isfile(path):
-        return lines
     for _, package in ElementTree.iterparse(path):
         if package.tag != "package":
             continue
@@ -2476,8 +2590,9 @@ def closures():
 
 
 def executed(t, coverage):
-    """Whether the risk-* run executed a Java trigger: its line, or - for a line without code of its own (a part of a
-    statement, an annotation, a header) and for a method trigger - any line of its method's body."""
+    """Whether the passing tests of the trigger's class (coverage: the lines of their report) executed a Java trigger:
+    its line, or - for a line without code of its own (a part of a statement, an annotation, a header) and for a method
+    trigger - any line of its method's body."""
     lines = coverage.get(t["path"][len(JAVA_ROOT):], {})
     if t["kind"] == JAVA and t["line"] in lines:
         return lines[t["line"]] > 0
@@ -2485,8 +2600,13 @@ def executed(t, coverage):
     return any(lines.get(n, 0) > 0 for n in range(first, last + 1))
 
 
-def judge(triggers, tests, coverage, waivers):
-    """Each trigger with its verdict: closed by tests, by a waiver, or open with the reason."""
+SHARED_NOTE = ("тесты шли параллельно в одной JVM: строка, выполненная при тестах разных классов сразу, не засчитана "
+               "ни одному")
+
+
+def judge(triggers, tests, coverage, waivers, shared=0):
+    """Each trigger with its verdict: closed by tests, by a waiver, or open with the reason. coverage is the lines each
+    class's passing tests executed (read_coverage): a line counts only for the class of the test that executed it."""
     passed = {}
     for test in tests:
         if test["status"] == PASSED:
@@ -2503,8 +2623,9 @@ def judge(triggers, tests, coverage, waivers):
             reason = f"{t['note']} - тест не закрывает: выполнение строки не доказывает порядок"
         elif not by:
             reason = f"нет прошедшего теста с меткой {t['class']}"
-        elif t["kind"] in (JAVA, METHOD) and not executed(t, coverage):
-            reason = f"{'строку' if t['kind'] == JAVA else 'метод'} не выполнил ни один тест с меткой risk-*"
+        elif t["kind"] in (JAVA, METHOD) and not executed(t, coverage.get(t["class"], {})):
+            reason = (f"{'строку' if t['kind'] == JAVA else 'метод'} не выполнил ни один прошедший тест с меткой "
+                      f"{t['class']}" + (f"; {SHARED_NOTE}" if shared else ""))
         else:
             rows.append((t, "tests", ", ".join(f"`{s}`" for s in by[:3]) + (f" и ещё {len(by) - 3}" if len(by) > 3 else "")))
             continue
@@ -2591,12 +2712,20 @@ def run_census(args, project, triggers, where, off=(), census=CENSUS_CLASSES, ba
     print_off("riskCensus", off)
     unchecked = print_unchecked(triggers, census)
     checked = [t for t in triggers if t["class"] in census]
-    rows = judge(checked, read_records(args.results or []), read_coverage(args.coverage), waivers) if checked else []
+    shared, missing, parallel = read_notes(args.results or [])
+    for why in missing:
+        print(f"riskCensus: warning - the risk-* tests ran without the JaCoCo agent ({why}): no line counts as executed")
+    rows = judge(checked, read_records(args.results or []), read_coverage(args.coverage), waivers,
+                 shared) if checked else []
     shown = project.baseline_name()
     rows, stale = apply_baseline(rows, baseline or [], shown)
-    if args.all:
+    if args.all and parallel:
+        # a line closed by the work of another test is no debt of the old code's: no list from this run
+        if os.path.exists(debt_path(args, project)):
+            os.remove(debt_path(args, project))
+    elif args.all:
         checked_classes = sorted(set(census) - {o["class"] for o in off}, key=CLASS_ORDER.get)
-        write_debt(debt_path(args, project), project, rows, checked_classes)
+        write_debt(debt_path(args, project), project, rows, checked_classes, args.run)
     debt = sum(1 for _, verdict, _ in rows if verdict == "baseline")
     note = "" if baseline is None else (f"\nБазовый список `{shown}`: записей — {len(baseline)}, открытых триггеров карты "
                                         f"в нём — {debt}, закрыто или нет в коде — {len(stale)}.\n")
@@ -2607,7 +2736,7 @@ def run_census(args, project, triggers, where, off=(), census=CENSUS_CLASSES, ba
         print(f"riskCensus: nothing to check ({where})")
         empty = f"Триггеров классов переписи нет ({where}).\n" if unchecked else f"Карта рисков пуста ({where}).\n"
         write_report(args.report, empty + outside_the_census(unchecked) + note)
-        return 0
+        return refuse_parallel(parallel)
     table = census_table(rows)
     print(table)
     write_report(args.report, table + "\n" + outside_the_census(unchecked) + note)
@@ -2618,6 +2747,8 @@ def run_census(args, project, triggers, where, off=(), census=CENSUS_CLASSES, ba
     open_rows = [(t, detail) for t, verdict, detail in rows if verdict == "open"]
     classes = sorted({t["class"] for t in triggers}, key=CLASS_ORDER.get)
     by_waiver = sum(1 for _, verdict, _ in rows if verdict == "waiver")
+    if not open_rows and parallel:
+        return refuse_parallel(parallel)
     if not open_rows:
         closed = f"{len(triggers)} triggers" if baseline is None else f"{len(triggers) - debt} of {len(triggers)} triggers"
         print(f"riskCensus: OK - {closed} in {len(classes)} classes closed, {by_waiver} by a waiver" +
@@ -2640,7 +2771,18 @@ def run_census(args, project, triggers, where, off=(), census=CENSUS_CLASSES, ba
         else:
             print(f"riskCensus: triggers outside {shown} are new debt: close each with a tagged test or a waiver with a "
                   f"reason; adding a trigger to the baseline is the owner's decision (gauntlet/risks.md)")
+    refuse_parallel(parallel)
     return 1
+
+
+def refuse_parallel(parallel):
+    """5.2.2, contract 16.1: the census of tests that ran in parallel in a test JVM fails - the listener noted the switch
+    in effect there (read_notes). 1 with it, 0 without."""
+    for task, key in parallel:
+        print(f"riskCensus: FAILED - the risk-* tests of {task} ran in parallel ({key}=true in the test JVM): the work of "
+              f"one test closes another's line. The kit's -D sets it to false; _JAVA_OPTIONS or a doFirst of the project "
+              f"put it back: leave riskTest and riskAcceptanceTest out of it.")
+    return 1 if parallel else 0
 
 
 def write_report(path, text):
@@ -2666,7 +2808,9 @@ BASELINE_HEADER = """\
 # A closed trigger leaves the list: the gates name the entries that are closed or gone, --baseline-prune drops them
 # and --baseline writes the list anew.
 """
-DEBT_HEADER = re.compile(r"# (riskCensus|riskProbes) scope=(\S+) head=(\S+) module=(.*)")
+# 5.2.2: run= is the id of the Gradle run that wrote it (risks.gradle): the debt of riskCensus and the report of
+# riskProbes are one run's only with the same id
+DEBT_HEADER = re.compile(r"# (riskCensus|riskProbes) scope=(\S+) head=(\S+)(?: run=(\S+))? module=(.*)")
 # the second line of the debt riskCensus leaves: the classes checked in that run over all the code
 DEBT_CLASSES = re.compile(r"# classes=(.*)")
 # comment lines of riskProbes debt naming excluded routes / handlers or a skipped HandlerProbe
@@ -2765,9 +2909,10 @@ def debt_path(args, project):
     return os.path.join(project.dir, "build", "gauntlet", "risk", DEBT)
 
 
-def write_debt(path, project, rows, classes=None):
-    """The open triggers of a run over all the code, the baseline's included, for --baseline and --baseline-prune."""
-    lines = [f"# riskCensus scope=all head={head_of(project)} module={project.module}"]
+def write_debt(path, project, rows, classes=None, run=None):
+    """The open triggers of a run over all the code, the baseline's included, for --baseline and --baseline-prune;
+    run - the id of the Gradle run (--run)."""
+    lines = [f"# riskCensus scope=all head={head_of(project)}{f' run={run}' if run else ''} module={project.module}"]
     if classes is not None:
         lines.append(f"# classes={','.join(sorted(classes, key=CLASS_ORDER.get))}")
     lines += [entry_line("trigger", (t["class"], t["path"], t["text"])) for t, verdict, _ in rows
@@ -2781,7 +2926,7 @@ def read_debt(path, project, head):
     with open(path, encoding="utf-8") as f:
         first = (f.readline() or "").rstrip("\r\n")
     m = DEBT_HEADER.fullmatch(first)
-    if not m or m.group(2) != "all" or m.group(4) != project.module:
+    if not m or m.group(2) != "all" or m.group(5) != project.module:
         raise UsageError(f"{shown}: not the debt of a run over all the code of this build - {RUN_ALL} first")
     if m.group(3) != head:
         raise UsageError(f"{shown}: written at {m.group(3)[:12]}, HEAD is {head[:12]} - {RUN_ALL} first")
@@ -2792,6 +2937,12 @@ def debt_gate(path):
     """The gate that wrote a debt file, riskCensus or riskProbes: its first line, which read_debt checked."""
     with open(path, encoding="utf-8") as f:
         return DEBT_HEADER.fullmatch((f.readline() or "").rstrip("\r\n")).group(1)
+
+
+def debt_run(path):
+    """The id of the Gradle run that wrote a debt file (None: the file names none)."""
+    with open(path, encoding="utf-8") as f:
+        return DEBT_HEADER.fullmatch((f.readline() or "").rstrip("\r\n")).group(4)
 
 
 def debt_classes(path, shown):
@@ -2898,9 +3049,51 @@ def owner_debt(args, project, head, effect):
     return entries, gates, (None if missing_classes else saved_classes), missing_classes, excluded_units, handler_skipped
 
 
+PROBE_BASE_HINT = ("read the output of riskProbes: \"riskProbes: the probe test failed before the probe\" - set "
+                   "risk.probe.base in gauntlet/config/risks.properties to the Spring Boot base test class or test "
+                   "annotation of the project's tests, or (the owner's decision) risk.probes=off with "
+                   "risk.probes.reason=<why>; then " + RUN_ALL + " again (gauntlet/INSTALL.md)")
+
+
+def same_run_probes(args, project, head):
+    """5.2.2: --baseline takes riskProbes of the same Gradle run as riskCensus: its report over all the code, or the
+    kit's skip of the probe. Without one - the probe test failed before the probe, or riskProbes was left out - the
+    list would lose the debt of the endpoints without a word. The headers of every debt file chosen decide, given with
+    --debt or not (contract 14.6): one run (run=), one HEAD and one module for the census and the probe; the census
+    always, and a run= that is not empty (16.6) - a debt file of risk_map.py without --run is no Gradle run."""
+    risk = os.path.join(project.dir, "build", "gauntlet", "risk")
+    files = args.debt or [os.path.join(risk, DEBT), os.path.join(risk, "probe", "report", DEBT)]
+    headers = []
+    for path in files:
+        if os.path.isfile(path):
+            with open(path, encoding="utf-8") as f:
+                match = DEBT_HEADER.fullmatch((f.readline() or "").rstrip("\r\n"))
+            if match:
+                headers.append((os.path.relpath(os.path.abspath(path), project.root).replace(os.sep, "/"), match))
+    probes = [shown for shown, m in headers if m.group(1) == "riskProbes"]
+    if not probes:
+        shown = "--debt" if args.debt else os.path.relpath(files[1], project.root).replace(os.sep, "/")
+        raise UsageError(f"{shown}: no report of riskProbes over all the code - {PROBE_BASE_HINT}")
+    if not any(m.group(1) == "riskCensus" for _, m in headers):
+        # 5.2.2 (contract 15.6, 16.6): the probe alone is no list, whatever file holds it
+        if not args.debt and not os.path.isfile(files[0]):
+            raise UsageError(f"{files[0]}: no such file - {RUN_ALL} first")
+        shown = "--debt" if args.debt else os.path.relpath(files[0], project.root).replace(os.sep, "/")
+        raise UsageError(f"{shown}: no debt of riskCensus over all the code - {RUN_ALL} first")
+    if any(m.group(3) != head for _, m in headers):
+        return                                  # read_debt names the file written at another HEAD
+    if any(not m.group(4) for _, m in headers):
+        raise UsageError(f"{next(shown for shown, m in headers if not m.group(4))}: no Gradle run (run=) in its header - "
+                         f"the list takes riskCensus and riskProbes of one Gradle run: {RUN_ALL}")
+    if len({(m.group(4), m.group(5)) for _, m in headers}) > 1:
+        raise UsageError(f"{probes[0]}: of another Gradle run than the debt of riskCensus (a report or a skip left by an "
+                         f"earlier run) - {RUN_ALL} first")
+
+
 def run_baseline(args, project):
     """--baseline: the owner's list from the debt files of a run over all the code at the current HEAD."""
     head = head_of(project)
+    same_run_probes(args, project, head)
     entries, _, _, _, _, _ = owner_debt(args, project, head, "the list gets no entry of riskProbes")
     lines = sorted((entry_line(e["kind"], e["key"]) for e in entries),
                    key=lambda s: (CLASS_ORDER[s.split("\t")[0]], s))
@@ -3226,7 +3419,7 @@ def main(argv=None):
     ap.add_argument("--declarations", help="where the probe scope goes (riskProbes)")
     ap.add_argument("--census", action="store_true", help="riskCensus: judge the map against the risk-* tests run")
     ap.add_argument("--results", action="append", help="--census: a directory of the risk-* test records (repeatable)")
-    ap.add_argument("--coverage", help="--census: the JaCoCo XML report of the risk-* tests run")
+    ap.add_argument("--coverage", help="--census: the directory of the JaCoCo XML reports per risk class (riskCoverage)")
     ap.add_argument("--waivers", help="--census: the waivers file (risk.waivers of gauntlet.properties)")
     ap.add_argument("--report", help="--census: where the census table goes (Markdown, for the PR description)")
     ap.add_argument("--metric", action="store_true", help="the share of the classes of the final map closed at the "
@@ -3241,6 +3434,8 @@ def main(argv=None):
                     "the run over all the code at HEAD closed or no longer has; it adds none")
     ap.add_argument("--debt", action="append", help="--baseline, --baseline-prune: a debt file of riskCensus or "
                     "riskProbes (repeatable; default: both of build/gauntlet/risk)")
+    ap.add_argument("--run", help="--census: the id of the Gradle run, written into the debt of a run over all the code "
+                    "(risks.gradle)")
     args = ap.parse_args(argv)
     try:
         return run(args)
@@ -3264,6 +3459,8 @@ def run(args):
                          "--baseline, --all, --base, --census and --metric")
     if args.debt and not (args.baseline or args.baseline_prune):
         raise UsageError("--debt goes with --baseline or --baseline-prune")
+    if args.run and not args.census:
+        raise UsageError("--run goes with --census")
     if args.baseline:
         return run_baseline(args, writes_under_build(args, Project(args.module)))
     if args.baseline_prune:

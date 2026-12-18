@@ -260,6 +260,8 @@ def computePitEnvStamp = { Task pitTask ->
         }
         hostEnv.keySet().each { String k -> if (!envMap.containsKey(k)) trackedEnv.add(k) }
     }
+    // 5.3.1: the journal of task outcomes is a new file on every run - not in the name of the history
+    trackedEnv.remove('GAUNTLET_TASK_JOURNAL')
     trackedEnv.each { String k ->
         def pvEnv = pitTask.environment.containsKey(k) ? "SET=${pitTask.environment[k] ?: ''}" : 'UNSET'
         def tvEnv = (testTask instanceof Test && testTask.environment.containsKey(k)) ? "SET=${testTask.environment[k] ?: ''}" : 'UNSET'

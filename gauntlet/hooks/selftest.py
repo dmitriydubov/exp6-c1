@@ -28,7 +28,7 @@ FEATURES = FEATURES_REL
 
 
 def gate_tasks():
-    """What the Stop hook demands a "> Task" line for after a green exit (stop_gate.GATE_TASKS), by task."""
+    """What the Stop hook demands a run of after a green exit (stop_gate.GATE_TASKS), by task."""
     import importlib.util
     saved, sys.dont_write_bytecode = sys.dont_write_bytecode, True      # the kit stays as it is
     try:
@@ -40,13 +40,32 @@ def gate_tasks():
     return {task: sg.gate_tasks(task) for task in sg.GATE_TASKS}
 
 
-# Green, it names every task it ran the way Gradle does with --console=plain: "> Task :<name>"
+# A task of gauntletFast that enters Gradle's graph only through another: left out with it (-x), Gradle drops it too.
+# 5.2.2: the stand-in below printed every task whatever -x said, so it never showed that a pending spec left riskTest
+# out; the e2e suite (test_gradle_e2e) checks this list against `gauntletFast --dry-run` of a real build
+ONLY_THROUGH = (("riskCoverage", "riskCensus"), ("riskTest", "riskCoverage"), ("riskAcceptanceTest", "riskCoverage"))
+# Green, it names every task it ran the way Gradle does with --console=plain: "> Task :<name>" - but those left out
+# with -x and those that enter the graph only through one of them. 5.3.1: and it writes the journal of task outcomes
+# into $GAUNTLET_TASK_JOURNAL as the kit's service does (gradle/journal.gradle) - the Stop hook judges that
 FAKE_GRADLEW = ("#!/bin/sh\ncode=$(cat build/gauntlet/fake-exit 2>/dev/null || echo 0)\n"
                 "echo \"fake gradle $*\"\n"
-                "if [ \"$code\" = 0 ]; then\n  case $1 in\n"
+                "J=$GAUNTLET_TASK_JOURNAL; P=${J:+$J.part}; [ -z \"$P\" ] || rm -f \"$P\"; tasks=0\n"
+                "j() { [ -z \"$2\" ] || printf '%s\\n' \"{\\\"run\\\":\\\"fake-$$\\\",$1}\" >> \"$2\"; }\n"
+                "task=$1\nleft=' '\nprev=\n"
+                "for a in \"$@\"; do [ \"$prev\" != -x ] || left=\"$left$a \"; prev=$a; done\n"
+                + "".join(f"case $left in *' {via} '*) left=\"${{left}}{name} \" ;; esac\n" for name, via in ONLY_THROUGH)
+                + "if [ \"$code\" = 0 ]; then\n  case $task in\n"
                 + "".join(f"    {task}) names='{' '.join(names)}' ;;\n" for task, names in gate_tasks().items())
-                + "    *) names=$1 ;;\n  esac\n  for n in $names; do echo \"> Task :$n\"; done\n"
-                "else\n  echo 'CRAP FAIL com.example.X#y'\nfi\nexit $code\n")
+                + "    *) names=$task ;;\n  esac\n"
+                "  for n in $names; do case $left in *\" $n \"*) ;; *) echo \"> Task :$n\"; tasks=$((tasks + 1))\n"
+                "    j \"\\\"task\\\":\\\":$n\\\",\\\"outcome\\\":\\\"EXECUTED\\\"\" \"$P\" ;; esac; done\n"
+                "else\n  echo 'CRAP FAIL com.example.X#y'; tasks=1\n"
+                "  j \"\\\"task\\\":\\\":crapGate\\\",\\\"outcome\\\":\\\"FAILED\\\"\" \"$P\"\nfi\n"
+                # as the service: the start record with the first record, none for a run without a task
+                "if [ \"$tasks\" -gt 0 ] && [ -n \"$J\" ]; then\n"
+                "  j \"\\\"journal\\\":1,\\\"gradle\\\":\\\"8.14.3\\\",\\\"root\\\":\\\"$(pwd -P)\\\"\" \"$J\"\n"
+                "  cat \"$P\" >> \"$J\"; j \"\\\"end\\\":true,\\\"tasks\\\":$tasks\" \"$J\"\nfi\n"
+                "[ -z \"$P\" ] || rm -f \"$P\"\nexit $code\n")
 failures = []
 passed = 0
 
@@ -1930,7 +1949,7 @@ def release_4_15_guard_tests(repo):
     for agent, command in (("reviewer", run_logged + "gauntletFast --log /tmp/reviewer-gate.log"),
                            ("reviewer", "python3 -B gauntlet/hooks/stop_gate.py --verify-green gauntletFast --log "
                                         f"{M}build/gauntlet/gauntletFast-hook.log"),
-                           ("main", f"python3 -B gauntlet/hooks/stop_gate.py --verify-ran gauntlet --log {M}build/x.log"),
+                           ("main", f"python3 -B gauntlet/hooks/stop_gate.py --verify-ran gauntlet --journal {M}build/x.jsonl"),
                            ("main", "timeout 3300 python3 -B gauntlet/hooks/stop_gate.py --run-logged gauntlet --log /tmp/x.log"),
                            ("main", "gauntlet/hooks/stop_gate.py --run-logged gauntletFast --log /tmp/gauntlet-fast.log"),
                            # the words without the script are no run
@@ -3213,6 +3232,9 @@ def stop_tests(repo):
     r = stop()
     check("pending spec -> acceptance excluded", r.returncode == 0 and "-x acceptanceTest -x acceptanceCheck" in log(), log())
     check("pending spec -> note to agent", "human's approval" in r.stdout, r.stdout)
+    # 5.2.2 (Astra on medius#89): Gradle drops riskTest with riskCoverage and riskCensus, and the hook asked for it
+    check("pending spec -> riskTest left out with the census, not asked for",
+          r.returncode == 0 and "-x riskTest" in log() and "without running riskTest" not in r.stderr, r.stderr + log())
     # commit the spec: acceptance tasks come back
     git(repo, "add", FEATURES)
     git(repo, "commit", "-q", "-m", "spec: draft2")
@@ -3911,7 +3933,8 @@ def test_inputs_stop_tests(repo, settings, session):
 
 def hook_inputs(root):
     """The test inputs the Stop hook watches in the repository at root (paths from the root), computed by the hook's own
-    code - the same parser and the same overlay of the common settings as the hook uses."""
+    code - the same parser and the same overlay of the common settings as the hook uses - and which of them are
+    directories: the acceptance.features directory of each build, and an input that is a directory on disk."""
     spec = importlib.util.spec_from_file_location("stop_gate_under_test", os.path.join(HOOKS, "stop_gate.py"))
     hook = importlib.util.module_from_spec(spec)
     writes_bytecode, sys.dont_write_bytecode = sys.dont_write_bytecode, True
@@ -3920,7 +3943,11 @@ def hook_inputs(root):
         spec.loader.exec_module(hook)
         os.chdir(root)
         hook.configure_module()
-        return list(hook.INPUTS)
+        builds = hook.MODULES or ["."]
+        features = {hook.module_features_dir(m, hook.module_properties(m) if hook.MODULES else hook.properties())
+                    for m in builds}
+        inputs = list(hook.INPUTS)
+        return inputs, {p for p in inputs if p in features or os.path.isdir(os.path.join(root, p))}
     finally:
         os.chdir(cwd)
         sys.dont_write_bytecode = writes_bytecode
@@ -3928,7 +3955,8 @@ def hook_inputs(root):
 
 def workflow_paths_tests():
     """When the installed CI workflow uses a `paths:` filter: every file the tests read outside the source sets
-    (acceptance.inputs, test.inputs - the list the Stop hook watches) is listed after the '!' patterns."""
+    (acceptance.inputs, test.inputs - the list the Stop hook watches) is listed after the '!' patterns, a directory -
+    acceptance.features - as `<directory>/**`."""
     root = os.path.dirname(KIT)
     workflow = os.path.join(root, ".github", "workflows", "gauntlet.yml")
     if not os.path.isfile(workflow):
@@ -3943,8 +3971,15 @@ def workflow_paths_tests():
           block)
     negatives = [i for i, p in enumerate(patterns) if p.startswith("!")]
     tail = patterns[(negatives[-1] + 1) if negatives else 0:]
-    for path in hook_inputs(root):
-        check(f"CI paths list {path} after the '!' patterns", path in tail, str(patterns))
+    inputs, directories = hook_inputs(root)
+    for path in inputs:
+        if path in directories:
+            # 5.2.2: a GitHub filter matches files - the bare name of a directory matches none of the files in it
+            wanted = path.rstrip("/") + "/**"
+            check(f"CI paths list {wanted} after the '!' patterns", wanted in tail,
+                  f"{wanted} (a directory: its bare name matches no file in it); paths: {patterns}")
+        else:
+            check(f"CI paths list {path} after the '!' patterns", path in tail, str(patterns))
 
 
 def properties_format_tests():
